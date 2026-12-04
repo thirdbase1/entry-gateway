@@ -110,20 +110,19 @@ test.after(async () => {
   }
 });
 
-test("1a. /admin no longer serves a dashboard -- it redirects or answers 410", async () => {
+test("1a. /admin no longer serves a dashboard or redirects", async () => {
   const { status, body, headers } = await request(gatewayPort, { path: "/admin" });
   assert.ok(!body.includes("<html") && !body.includes("<!DOCTYPE"), "the gateway must not serve HTML anymore");
-  assert.ok(status === 302 || status === 410, `expected 302 redirect or 410 gone, got ${status}`);
-  if (status === 302) {
-    assert.match(headers.location || "", /admin\.entry-agents\.dev|^\//, "redirect target must be the configured dashboard URL");
-  }
+  assert.equal(status, 410, `expected 410 gone, got ${status}`);
+  assert.ok(!headers.location, "the gateway must never redirect");
   assert.ok(!headers["set-cookie"], "the gateway must never issue a session cookie anymore");
   assert.ok(!body.includes(ADMIN_KEY) && !body.includes(GW_KEY), "no key may appear in any response body");
 });
 
 test("1b. even a valid Bearer token gets no HTML dashboard and no cookie", async () => {
   const { status, body, headers } = await request(gatewayPort, { path: "/admin", headers: { Authorization: `Bearer ${ADMIN_KEY}` } });
-  assert.ok(status === 302 || status === 410);
+  assert.equal(status, 410);
+  assert.ok(!headers.location, "the gateway must never redirect");
   assert.ok(!body.includes(ADMIN_KEY) && !body.includes(GW_KEY));
   assert.ok(!headers["set-cookie"], "the legacy gw_dash session must not come back");
 });
@@ -279,19 +278,19 @@ test("5b. each retryable upstream response counts as one breaker failure", async
 });
 
 
-// ─── 7. Root path: redirect, never HTML ──────────────────────────────────────
+// ─── 7. Root path: JSON Gone, never HTML or redirect ─────────────────────────
 
-test("7a. / redirects to the dashboard or answers 410 -- no HTML is served", async () => {
+test("7a. / answers 410 without redirecting or serving HTML", async () => {
   const { status, body, headers } = await request(gatewayPort, { path: "/" });
-  assert.ok(status === 302 || status === 410, `expected 302 or 410, got ${status}`);
+  assert.equal(status, 410, `expected 410, got ${status}`);
+  assert.ok(!headers.location, "the gateway must never redirect");
   assert.ok(!body.includes("<!DOCTYPE") && !body.includes("OpenAIThirdParty"), "the old landing page must be gone");
-  if (status === 302) assert.match(headers.location || "", /admin\.entry-agents\.dev|^\//);
 });
 
 test("7b. / never reflects the Host header (no HTML surface remains)", async () => {
   const { body, headers } = await request(gatewayPort, { path: "/", headers: { Host: 'x"><script>alert(1)</script>' } });
   assert.ok(!body.includes("<script>alert(1)</script>"));
-  if (headers.location) assert.ok(!headers.location.includes("script"), "redirect target must not reflect the Host header");
+  assert.ok(!headers.location, "the gateway must never redirect");
 });
 
 test("7c. / never leaks any API key", async () => {

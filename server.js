@@ -1545,23 +1545,22 @@ app.get("/v1/debug/routes", metricsAuth, (_req, res) => {
   });
 });
 
-// ─── Dashboard + landing redirect ─────────────────────────────────────────────
-// The admin dashboard and the public landing page moved to the dedicated
-// Next.js app (dashboard/, deployed as its own Vercel project with its own
-// OTP-based authentication). The gateway is an API surface only now: these
-// routes redirect humans to the dashboard (when DASHBOARD_PUBLIC_URL is
-// configured) and answer 410 Gone otherwise. No HTML is served from the
-// gateway anymore, and no session cookie is ever issued by it.
-const dashboardUrl = () => (process.env.DASHBOARD_PUBLIC_URL || "").replace(/\/+$/, "");
-const serveRedirectToDashboard = (_req, res) => {
-  const url = dashboardUrl();
-  if (!url) return res.status(410).json({ error: { type: "GoneError", message: "The gateway HTML dashboard was removed. Configure DASHBOARD_PUBLIC_URL to redirect to the new dashboard." } });
+// ─── Dashboard + landing paths ────────────────────────────────────────────────
+// The gateway is an API surface only. The dashboard and public landing page
+// live in a separate application, so these paths must never redirect visitors
+// or issue cookies. Return an explicit JSON response instead.
+const gatewayHtmlRemoved = (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  res.redirect(302, url + "/");
+  res.status(410).json({
+    error: {
+      type: "GoneError",
+      message: "The gateway HTML dashboard has been removed. Use the API routes instead.",
+    },
+  });
 };
 
-app.get("/", serveRedirectToDashboard);
-app.get("/admin", serveRedirectToDashboard);
+app.get("/", gatewayHtmlRemoved);
+app.get("/admin", gatewayHtmlRemoved);
 
 // Catch-all 404 in JSON: no route serves HTML anymore, so Express's default
 // HTML 404 page must never appear on this API surface.
