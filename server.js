@@ -1,4 +1,5 @@
 import express from "express";
+import { readFileSync } from "node:fs";
 import { createHash, timingSafeEqual } from "crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import {
@@ -16,6 +17,10 @@ import {
   flushPendingWrites,
   CB_COOLDOWN_MS,
   usingDb,
+  hasGatewayApiKey,
+  listGatewayApiKeys,
+  createGatewayApiKey,
+  revokeGatewayApiKey,
 } from "./metrics-store.js";
 import { evaluateSpendLimit, secondsUntilNextWatMidnight } from "./spend-guard.js";
 import { getOrCreateCachedContent } from "./gemini-cache.js";
@@ -330,11 +335,11 @@ function rateLimitAllowed(key) {
   return { allowed: false, remaining: 0 };
 }
 
-const auth = (req, res, next) => {
+const auth = async (req, res, next) => {
   const supplied = bearerToken(req);
   const valid = keyHashes();
-  if (!valid.size) return res.status(500).json({ error: { type: "ConfigError", message: "GATEWAY_API_KEYS is not configured." } });
-  if (!inHashSet(valid, supplied)) return res.status(401).json({ error: { type: "AuthError", message: "Invalid or missing API key." } });
+  if (!valid.size && !usingDb()) return res.status(500).json({ error: { type: "ConfigError", message: "No Gateway API key store is configured." } });
+  if (!inHashSet(valid, supplied) && !(await hasGatewayApiKey(supplied))) return res.status(401).json({ error: { type: "AuthError", message: "Invalid or missing API key." } });
   const rl = rateLimitAllowed(supplied);
   if (!rl.allowed) {
     res.setHeader("Retry-After", "1");
@@ -474,10 +479,9 @@ for (const legacy of ["ADMIN_API_KEYS", "ADMIN_AUTOAUTH", "ADMIN_STRICT_KEYS", "
 // list models with their inference key), and the dashboard also renders it.
 // Inference keys go through auth() so they keep per-key rate limiting and
 // headers; the metrics credential is accepted as the second path.
-const modelsAuth = (req, res, next) => {
+const modelsAuth = async (req, res, next) => {
   const supplied = bearerToken(req);
-  if (!keyHashes().size) return res.status(500).json({ error: { type: "ConfigError", message: "GATEWAY_API_KEYS is not configured." } });
-  if (inHashSet(keyHashes(), supplied)) return auth(req, res, next);
+  if (inHashSet(keyHashes(), supplied) || await hasGatewayApiKey(supplied)) return auth(req, res, next);
   if (inHashSet(metricsKeyHashes(), supplied) || metricsOidcConfig()) return metricsAuth(req, res, next);
   return res.status(401).json({ error: { type: "AuthError", message: "Invalid or missing API key." } });
 };
@@ -1389,6 +1393,24 @@ app.get("/health", async (_req, res) => {
     gitSha: process.env.GIT_SHA || process.env.VERCEL_GIT_COMMIT_SHA || undefined,
     bootedAt: new Date(startTime).toISOString(),
   });
+});
+
+const adminHtml = readFileSync(new URL("./admin.html", import.meta.url), "utf8");
+app.get("/admin", (_req, res) => res.type("html").send(adminHtml));
+app.get("/admin/api/keys", metricsAuth, async (_req, res) => {
+  res.json({ keys: await listGatewayApiKeys() });
+});
+app.post("/admin/api/keys", metricsAuth, async (req, res) => {
+  try {
+    const created = await createGatewayApiKey(req.body?.label);
+    res.status(201).json({ key: created });
+  } catch (error) {
+    res.status(503).json({ error: { type: "ControlPlaneError", message: error instanceof Error ? error.message : String(error) } });
+  }
+});
+app.delete("/admin/api/keys/:id", metricsAuth, async (req, res) => {
+  const revoked = await revokeGatewayApiKey(req.params.id);
+  res.status(revoked ? 200 : 404).json({ revoked });
 });
 
 app.get("/metrics", metricsAuth, async (req, res) => {

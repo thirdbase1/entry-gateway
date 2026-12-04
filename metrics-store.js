@@ -37,6 +37,7 @@
 // consistent, which is fine for a single local `node server.js` process.
 
 import { neon } from "@neondatabase/serverless";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 const MAX_SAMPLES = 500; // capped list length per latency/ttft series
 
@@ -193,6 +194,16 @@ async function ensureSchema() {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
       expires_at_ms BIGINT
+    )
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS gw_api_keys (
+      id TEXT PRIMARY KEY,
+      label TEXT NOT NULL DEFAULT '',
+      key_hash TEXT NOT NULL UNIQUE,
+      key_prefix TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      revoked_at TIMESTAMPTZ
     )
   `;
   schemaEnsuredAt = Date.now();
@@ -1408,5 +1419,63 @@ export async function getDailySpendUsd(day = localDay()) {
   } catch (error) {
     recordDbFailure(error);
     return mem.daily.get(`${day}|global|_`)?.estimatedSpend || 0;
+  }
+}
+
+
+// ─── Gateway API key control plane ─────────────────────────────────────────
+const apiKeyCache = { at: 0, hashes: new Set() };
+const apiKeyHash = (value) => createHash("sha256").update(String(value)).digest("hex");
+
+export async function hasGatewayApiKey(value) {
+  if (!value) return false;
+  const now = Date.now();
+  if (now - apiKeyCache.at > 5000) {
+    if (dbUsable()) {
+      try {
+        await ensureSchema();
+        const rows = await sql`SELECT key_hash FROM gw_api_keys WHERE revoked_at IS NULL`;
+        apiKeyCache.hashes = new Set(rows.map((row) => row.key_hash));
+        apiKeyCache.at = now;
+      } catch (error) {
+        recordDbFailure(error);
+      }
+    }
+  }
+  return apiKeyCache.hashes.has(apiKeyHash(value));
+}
+
+export async function listGatewayApiKeys() {
+  if (!dbUsable()) return [];
+  try {
+    await ensureSchema();
+    const rows = await sql`SELECT id, label, key_prefix, created_at, revoked_at FROM gw_api_keys ORDER BY created_at DESC`;
+    return rows.map((row) => ({ id: row.id, label: row.label, prefix: row.key_prefix, createdAt: row.created_at, revokedAt: row.revoked_at }));
+  } catch (error) {
+    recordDbFailure(error);
+    return [];
+  }
+}
+
+export async function createGatewayApiKey(label = "") {
+  const value = `eg_live_${randomBytes(24).toString("base64url")}`;
+  const record = { id: randomUUID(), label: String(label).trim().slice(0, 80), keyHash: apiKeyHash(value), prefix: value.slice(0, 16) };
+  if (!dbUsable()) throw new Error("Gateway key storage is not configured");
+  await ensureSchema();
+  await sql`INSERT INTO gw_api_keys (id, label, key_hash, key_prefix) VALUES (${record.id}, ${record.label}, ${record.keyHash}, ${record.prefix})`;
+  apiKeyCache.at = 0;
+  return { id: record.id, label: record.label, prefix: record.prefix, key: value };
+}
+
+export async function revokeGatewayApiKey(id) {
+  if (!dbUsable()) return false;
+  try {
+    await ensureSchema();
+    const rows = await sql`UPDATE gw_api_keys SET revoked_at = NOW() WHERE id = ${id} AND revoked_at IS NULL RETURNING id`;
+    apiKeyCache.at = 0;
+    return rows.length > 0;
+  } catch (error) {
+    recordDbFailure(error);
+    return false;
   }
 }
