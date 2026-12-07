@@ -316,3 +316,12 @@ docker run --env-file .env -p 8787:8787 entry-gateway
 ```
 
 Only use upstream keys and models you are authorized to use and comply with their terms.
+
+## SubQ Savant 1.4
+
+SubQ routes use a dedicated additive slot so existing provider route variables are preserved. Set these server-side in the deployment environment:
+
+~~~text
+SUBQ_API_KEY=<server-side-secret>
+EXTRA_MODEL_ROUTES_JSON_9=[{"id":"subq-savant-1.4","name":"SubQ Savant 1.4","provider":"subq","protocol":"openai-chat","upstreamBaseURL":"https://api.subq.ai/v1","upstreamModel":"subq-savant-1.4","upstreamApiKeyEnv":"SUBQ_API_KEY","timeoutMs":300000,"context_window":4194304,"cost":{"input":0.10,"output":0.50,"cache_read":0.01},"reasoning":{"supported":true,"efforts":["low","high","max"],"mapping":{"type":"openai_effort"}}}]
+~~~
