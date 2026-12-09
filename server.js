@@ -202,7 +202,7 @@ const keys = ttlCache(() => new Set((process.env.GATEWAY_API_KEYS || "").split("
 // Keep TOKEN_HARBOR_API_KEY server-side; never place the secret in route JSON.
 // EXTRA_MODEL_ROUTES_JSON_7: dedicated additive slot for StepFun routes.
 // EXTRA_MODEL_ROUTES_JSON_8: dedicated additive slot for DPHN routes.
-// EXTRA_MODEL_ROUTES_JSON_9: dedicated additive slot for SubQ routes.
+// EXTRA_MODEL_ROUTES_JSON_9: dedicated additive slot for SubQ and OpenRouter routes.
 // Keep provider API keys server-side; never place secrets in route JSON.
 
 // ─── Public model ids: ":free" suffix stripping ──────────────────────────────
