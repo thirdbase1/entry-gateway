@@ -215,6 +215,7 @@ const keys = ttlCache(() => new Set((process.env.GATEWAY_API_KEYS || "").split("
 // EXTRA_MODEL_ROUTES_JSON_8: dedicated additive slot for DPHN routes.
 // EXTRA_MODEL_ROUTES_JSON_9: dedicated additive slot for SubQ and OpenRouter routes.
 // EXTRA_MODEL_ROUTES_JSON_10: dedicated additive slot for the next model addition.
+// EXTRA_MODEL_ROUTES_JSON_11: dedicated additive slot for the next model addition.
 // Keep provider API keys server-side; never place secrets in route JSON.
 
 // ─── Public model ids: ":free" suffix stripping ──────────────────────────────
