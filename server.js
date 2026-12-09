@@ -143,6 +143,13 @@ const parseJson = (name, fallback) => {
   try { return process.env[name] ? JSON.parse(process.env[name]) : fallback; }
   catch (e) { console.error(`${name}: invalid JSON: ${e.message}`); return fallback; }
 };
+// Route environment slots accept either the documented array form or one
+// model object pasted directly into the variable. Normalize both forms so a
+// single-model addition cannot disappear silently.
+const parseRouteList = (name) => {
+  const value = parseJson(name, []);
+  return Array.isArray(value) ? value : (value && typeof value === "object" ? [value] : []);
+};
 // PERF: keys()/adminKeys()/configured() used to re-parse env vars (JSON.parse
 // across 6 route lists, plus split/trim/Set construction) on EVERY request.
 // Under high concurrency that's pure wasted CPU on the hot path. These are
@@ -229,17 +236,17 @@ function normalizeRouteFreeId(r) {
 }
 
 const configured = ttlCache(() => [
-  ...(Array.isArray(parseJson("MODEL_ROUTES_JSON", [])) ? parseJson("MODEL_ROUTES_JSON", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_2", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_2", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_3", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_3", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_4", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_4", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_5", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_5", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_6", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_6", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_7", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_7", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_8", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_8", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_9", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_9", []) : []),
-  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_10", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_10", []) : []),
+  ...(parseRouteList("MODEL_ROUTES_JSON")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_2")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_3")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_4")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_5")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_6")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_7")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_8")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_9")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")),
 ].filter(r => r?.id && r?.upstreamBaseURL).map(r => ({ protocol: "openai-chat", priority: 100, enabled: true, ...r })).map(normalizeRouteFreeId));
 const routes = ttlCache(() => {
   const m = new Map();
@@ -1640,17 +1647,17 @@ setInterval(discover, Number(process.env.DISCOVERY_REFRESH_MS || 21600000)).unre
 // surface as a user-visible 502 on the first request that hits it.
 validateStartupConfig({
   routeSources: [
-    ["MODEL_ROUTES_JSON", parseJson("MODEL_ROUTES_JSON", [])],
-    ["EXTRA_MODEL_ROUTES_JSON", parseJson("EXTRA_MODEL_ROUTES_JSON", [])],
-    ["EXTRA_MODEL_ROUTES_JSON_2", parseJson("EXTRA_MODEL_ROUTES_JSON_2", [])],
-    ["EXTRA_MODEL_ROUTES_JSON_3", parseJson("EXTRA_MODEL_ROUTES_JSON_3", [])],
-    ["EXTRA_MODEL_ROUTES_JSON_4", parseJson("EXTRA_MODEL_ROUTES_JSON_4", [])],
-    ["EXTRA_MODEL_ROUTES_JSON_5", parseJson("EXTRA_MODEL_ROUTES_JSON_5", [])],
-    ["EXTRA_MODEL_ROUTES_JSON_6", parseJson("EXTRA_MODEL_ROUTES_JSON_6", [])],
-    ["EXTRA_MODEL_ROUTES_JSON_7", parseJson("EXTRA_MODEL_ROUTES_JSON_7", [])],
-    ["EXTRA_MODEL_ROUTES_JSON_8", parseJson("EXTRA_MODEL_ROUTES_JSON_8", [])],
-    ["EXTRA_MODEL_ROUTES_JSON_9", parseJson("EXTRA_MODEL_ROUTES_JSON_9", [])],
-    ["EXTRA_MODEL_ROUTES_JSON_10", parseJson("EXTRA_MODEL_ROUTES_JSON_10", [])],
+    ["MODEL_ROUTES_JSON", parseRouteList("MODEL_ROUTES_JSON")],
+    ["EXTRA_MODEL_ROUTES_JSON", parseRouteList("EXTRA_MODEL_ROUTES_JSON")],
+    ["EXTRA_MODEL_ROUTES_JSON_2", parseRouteList("EXTRA_MODEL_ROUTES_JSON_2")],
+    ["EXTRA_MODEL_ROUTES_JSON_3", parseRouteList("EXTRA_MODEL_ROUTES_JSON_3")],
+    ["EXTRA_MODEL_ROUTES_JSON_4", parseRouteList("EXTRA_MODEL_ROUTES_JSON_4")],
+    ["EXTRA_MODEL_ROUTES_JSON_5", parseRouteList("EXTRA_MODEL_ROUTES_JSON_5")],
+    ["EXTRA_MODEL_ROUTES_JSON_6", parseRouteList("EXTRA_MODEL_ROUTES_JSON_6")],
+    ["EXTRA_MODEL_ROUTES_JSON_7", parseRouteList("EXTRA_MODEL_ROUTES_JSON_7")],
+    ["EXTRA_MODEL_ROUTES_JSON_8", parseRouteList("EXTRA_MODEL_ROUTES_JSON_8")],
+    ["EXTRA_MODEL_ROUTES_JSON_9", parseRouteList("EXTRA_MODEL_ROUTES_JSON_9")],
+    ["EXTRA_MODEL_ROUTES_JSON_10", parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")],
   ],
   discoverySources: parseJson("MODEL_DISCOVERY_JSON", []),
 });
