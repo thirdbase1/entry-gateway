@@ -673,3 +673,7 @@ The metrics flush path built parameterized SQL strings and called the Neon clien
 ## Lessons learned (2026-10-13): DPHN long-thinking timeout
 
 - DPHN DeepSeek V4.1 Flash can stream normally but some reasoning-heavy turns exceed two minutes. The Gateway's default 120,000 ms upstream abort caused requests to stop around 123 seconds even while the upstream route was healthy. The DPHN route now uses a 295,000 ms timeout, below Vercel's 300-second function limit.
+
+## 2026-12-09: Route slots now accept a single model object
+
+The Gateway route loader now normalizes each `MODEL_ROUTES_JSON` and `EXTRA_MODEL_ROUTES_JSON*` slot from either an array or one JSON model object. This prevents a single-model value pasted into JSON 10 from being silently ignored. The OpenRouter Muse Ember route is live and visible in `/health`.
