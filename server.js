@@ -47,6 +47,10 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json({ limit: "25mb" }));
+// Accept direct natural-language prompts as well as JSON. JSON clients keep
+// the existing OpenAI/Anthropic/Gemini shapes; text/plain is normalized in
+// handle() after the protocol and requested model are known.
+app.use(express.text({ type: ["text/plain", "text/*"], limit: "25mb" }));
 
 // CORS: the settings/gateway dashboard on entry-agents.vercel.app calls
 // CORS: the inference API is called SERVER-to-server by Entry Agents (no
@@ -1211,7 +1215,19 @@ async function handle(req, res) {
   // middleware (e.g. mounted directly in a test).
   const id = res.locals?.requestId || `gw_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const p = protocol(req.path);
+  const isPlainText = typeof req.body === "string" && req.is("text/*");
   let model = modelFor(req, p);
+  if (isPlainText) {
+    // A model can be supplied as ?model=... or X-Model. If omitted, use the
+    // first enabled route for this protocol, making a bare text prompt useful
+    // without forcing callers to construct a provider-specific JSON body.
+    const requestedModel = req.query?.model || req.get("x-model") || req.get("x-gateway-model");
+    model = requestedModel || routes().find(r => r.protocol === p && r.enabled !== false)?.id;
+    if (p === "openai-chat") req.body = { model, messages: [{ role: "user", content: req.body }] };
+    else if (p === "openai-responses") req.body = { model, input: req.body };
+    else if (p === "anthropic-messages") req.body = { model, max_tokens: 4096, messages: [{ role: "user", content: req.body }] };
+    else if (p === "gemini-generate") req.body = { contents: [{ role: "user", parts: [{ text: req.body }] }] };
+  }
   // Accept legacy ":free"-suffixed client requests too: they route to the
   // same stripped public id, so old callers keep working after the public
   // catalog switched to clean ids.
@@ -1227,7 +1243,7 @@ async function handle(req, res) {
   // body would be re-serialized per candidate. A clean 400 keeps this
   // OpenAI-compatible endpoint behaving like one.
   if (req.body !== undefined && (typeof req.body !== "object" || req.body === null || Array.isArray(req.body))) {
-    return res.status(400).json({ error: { type: "InvalidRequestError", message: "Request body must be a JSON object." } });
+    return res.status(400).json({ error: { type: "InvalidRequestError", message: "Request body must be a JSON object or text/plain prompt." } });
   }
   const failures = [];
   // Providers whose routes are known-bad for THIS request (missing secret /

@@ -677,3 +677,7 @@ The metrics flush path built parameterized SQL strings and called the Neon clien
 ## 2026-12-09: Route slots now accept a single model object
 
 The Gateway route loader now normalizes each `MODEL_ROUTES_JSON` and `EXTRA_MODEL_ROUTES_JSON*` slot from either an array or one JSON model object. This prevents a single-model value pasted into JSON 10 from being silently ignored. The OpenRouter Muse Ember route is live and visible in `/health`.
+
+## 2026-12-09: Dynamic plain-text inference input
+
+Inference endpoints now accept `text/plain` prompts in addition to their existing JSON request formats. The Gateway uses `?model=...`, `X-Model`, or `X-Gateway-Model` when supplied, otherwise it selects the first enabled route for the endpoint protocol, then builds the appropriate OpenAI Chat, OpenAI Responses, Anthropic Messages, or Gemini request body.
