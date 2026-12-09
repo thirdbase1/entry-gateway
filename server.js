@@ -203,6 +203,7 @@ const keys = ttlCache(() => new Set((process.env.GATEWAY_API_KEYS || "").split("
 // EXTRA_MODEL_ROUTES_JSON_7: dedicated additive slot for StepFun routes.
 // EXTRA_MODEL_ROUTES_JSON_8: dedicated additive slot for DPHN routes.
 // EXTRA_MODEL_ROUTES_JSON_9: dedicated additive slot for SubQ and OpenRouter routes.
+// EXTRA_MODEL_ROUTES_JSON_10: dedicated additive slot for the next model addition.
 // Keep provider API keys server-side; never place secrets in route JSON.
 
 // ─── Public model ids: ":free" suffix stripping ──────────────────────────────
@@ -238,6 +239,7 @@ const configured = ttlCache(() => [
   ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_7", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_7", []) : []),
   ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_8", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_8", []) : []),
   ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_9", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_9", []) : []),
+  ...(Array.isArray(parseJson("EXTRA_MODEL_ROUTES_JSON_10", [])) ? parseJson("EXTRA_MODEL_ROUTES_JSON_10", []) : []),
 ].filter(r => r?.id && r?.upstreamBaseURL).map(r => ({ protocol: "openai-chat", priority: 100, enabled: true, ...r })).map(normalizeRouteFreeId));
 const routes = ttlCache(() => {
   const m = new Map();
@@ -1648,6 +1650,7 @@ validateStartupConfig({
     ["EXTRA_MODEL_ROUTES_JSON_7", parseJson("EXTRA_MODEL_ROUTES_JSON_7", [])],
     ["EXTRA_MODEL_ROUTES_JSON_8", parseJson("EXTRA_MODEL_ROUTES_JSON_8", [])],
     ["EXTRA_MODEL_ROUTES_JSON_9", parseJson("EXTRA_MODEL_ROUTES_JSON_9", [])],
+    ["EXTRA_MODEL_ROUTES_JSON_10", parseJson("EXTRA_MODEL_ROUTES_JSON_10", [])],
   ],
   discoverySources: parseJson("MODEL_DISCOVERY_JSON", []),
 });
