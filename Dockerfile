@@ -11,13 +11,15 @@ COPY api ./api
 ENV NODE_ENV=production PORT=8787
 EXPOSE 8787
 USER node
-# HEALTHCHECK hits the liveness probe, not /health: /health does live Postgres
+# HEALTHCHECK hits liveness AND readiness (not /health): /health does live Postgres
 # reads, and a container whose metrics DB is slow must not be reported dead
-# while it is still serving proxied traffic. Alpine's node image ships no
+# while it is still serving proxied traffic. Readiness additionally
+# reports saturated (at MAX_CONCURRENT_REQUESTS) so an autoscaler stops
+# sending new work to a full replica; in-flight streams are unaffected. Alpine's node image ships no
 # curl/wget, so use node itself rather than adding a package to the attack
 # surface of a production image.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8787)+'/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  CMD ["node", "-e", "Promise.all(['/health/live','/health/ready'].map(p=>fetch('http://127.0.0.1:'+(process.env.PORT||8787)+p).then(r=>r.ok).catch(()=>false))).then(a=>process.exit(a.every(Boolean)?0:1))"]
 # fail-fast on unhandled rejections (server.js installs an exit hook; see
 # the graceful-shutdown section there). Node 20's default is already "throw";
 # this pins the behavior explicitly against future default changes.

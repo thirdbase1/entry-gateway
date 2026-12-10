@@ -14,6 +14,7 @@ import {
   countActiveLeases,
   getDailySpendUsd,
   flushPendingWrites,
+  scheduleWindowFlush,
   CB_COOLDOWN_MS,
   usingDb,
 } from "./metrics-store.js";
@@ -22,6 +23,36 @@ import { getOrCreateCachedContent } from "./gemini-cache.js";
 import { createUpstreamAbort } from "./upstream-abort.js";
 import { validateStartupConfig } from "./config-validation.js";
 import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js";
+
+// ─── Upstream connection pooling (load) ──────────────────────────────────────
+// Node's global fetch defaults to a small per-origin pool (~10 connections).
+// Behind a long-lived Rimbra process serving many concurrent SSE streams to
+// a handful of providers, that cap queues requests behind each other even
+// when the provider could take more. Install a larger pooled dispatcher.
+// undici is a declared dependency specifically for this: dynamic require of
+// the builtin is not available across Node builds we support (verified:
+// MODULE_NOT_FOUND on local Node 24), so we import the package and ALWAYS
+// fail soft to Node's default agent if it is somehow unavailable — pooling
+// is an optimization, never a boot blocker. Operators can tune/disable:
+//   UPSTREAM_POOL_CONNECTIONS (default 128 per origin)
+//   UPSTREAM_POOL_KEEPALIVE_MS (default 4000)
+//   UPSTREAM_POOL_DISABLE=1
+export const UPSTREAM_POOL = await (async () => {
+  if (process.env.UPSTREAM_POOL_DISABLE === "1") return { installed: false, reason: "disabled" };
+  const connections = Math.max(1, Number(process.env.UPSTREAM_POOL_CONNECTIONS || 128));
+  const keepAliveTimeout = Math.max(0, Number(process.env.UPSTREAM_POOL_KEEPALIVE_MS || 4000));
+  try {
+    const { Agent, setGlobalDispatcher } = await import("undici");
+    if (typeof Agent !== "function" || typeof setGlobalDispatcher !== "function") {
+      return { installed: false, reason: "undici-shape" };
+    }
+    setGlobalDispatcher(new Agent({ connections, keepAliveTimeout, keepAliveMaxTimeout: 600_000 }));
+    return { installed: true, connections, keepAliveTimeout };
+  } catch (e) {
+    console.error(JSON.stringify({ type: "upstream_pool_fallback", error: e instanceof Error ? e.message : String(e) }));
+    return { installed: false, reason: "undici-unavailable" };
+  }
+})();
 
 const app = express();
 // Vercel (and most PaaS) terminate TLS upstream and forward to this
@@ -39,8 +70,14 @@ app.set("trust proxy", true);
 // later middleware or route handler ever runs -- still carries a correlation
 // id the operator can grep for. Previously only handle()'s success/502 paths
 // set the header, so every rejected request arrived with no id at all.
+let requestIdCounter = 0;
 app.use((req, res, next) => {
-  const id = `gw_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  // Monotonic per-process counter + timestamp: cheaper than Math.random()
+  // on the hot path and still unique within a process lifetime. Format
+  // stays `gw_<ms>_<token>` so log greps and the header contract clients
+  // already see are unchanged.
+  requestIdCounter = (requestIdCounter + 1) >>> 0;
+  const id = `gw_${Date.now()}_${requestIdCounter.toString(36).padStart(6, "0")}`;
   res.locals.requestId = id;
   res.setHeader("x-gateway-request-id", id);
   next();
@@ -268,6 +305,34 @@ const routes = ttlCache(() => {
   for (const r of [...configured(), ...discovered]) m.set(`${r.id}|${r.protocol}|${r.upstreamBaseURL}|${r.upstreamModel || r.id}|${r.upstreamApiKeyEnv || ""}`, r);
   return [...m.values()];
 });
+
+// Candidate index: routes() scans + sorts on EVERY request (bodySizeGuard,
+// handle()). Build a `${id}|${protocol}` -> priority-sorted enabled-route
+// list once per routes() TTL window and reuse it. The index is rebuilt
+// whenever the underlying routes array identity changes (TTL refresh or a
+// discovery update), so config rotation semantics are unchanged. Callers
+// must treat the returned array as read-only (handle() only iterates it).
+let candidateIndexCache = { source: null, index: null };
+function getCandidateIndex() {
+  const all = routes();
+  if (candidateIndexCache.source === all && candidateIndexCache.index) return candidateIndexCache.index;
+  const index = new Map();
+  for (const r of all) {
+    if (r.enabled === false) continue;
+    const key = `${r.id}|${r.protocol}`;
+    let list = index.get(key);
+    if (!list) { list = []; index.set(key, list); }
+    list.push(r);
+  }
+  for (const list of index.values()) list.sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100));
+  candidateIndexCache = { source: all, index };
+  return index;
+}
+// Cached /v1/models payload, keyed to the same routes() identity. The
+// handler previously rebuilt grouping + reasoning aggregation per request;
+// SDK clients and dashboards poll this frequently. The payload object is
+// only ever read (JSON-serialized) by res.json(), never mutated.
+let modelsPayloadCache = { source: null, payload: null };
 const bearerToken = req => ((req.headers.authorization || "").startsWith("Bearer ") ? req.headers.authorization.slice(7).trim() : "");
 
 // SECURITY: constant-time key verification. The previous auth paths used
@@ -391,6 +456,39 @@ const spendLimitGuard = async (req, res, next) => {
       message: `Daily estimated spend ceiling reached ($${decision.spent.toFixed(2)} of $${decision.limit.toFixed(2)}). Resets at 12am WAT.`,
     },
   });
+};
+
+// ─── Per-instance concurrency shed (load) ────────────────────────────────────
+// Prevents a single replica from accepting work it cannot finish before its
+// upstream/provider quota (or its own memory) runs out. Deliberately
+// opt-in: MAX_CONCURRENT_REQUESTS unset/0 keeps current behavior exactly.
+// When set, the (N+1)th concurrent proxied request is shed immediately with
+// 503 + Retry-After instead of queueing unboundedly in memory. The slot is
+// held for the whole handle() (including streaming) and always released.
+// This is a per-replica brake for autoscaling, not a global quota: Rimbra
+// adds replicas, each replica sheds only its own excess.
+const MAX_CONCURRENT_REQUESTS = Math.max(0, Number(process.env.MAX_CONCURRENT_REQUESTS || 0));
+let inFlightRequests = 0;
+export function gatewayLoadSnapshot() {
+  return {
+    inFlight: inFlightRequests,
+    maxConcurrent: MAX_CONCURRENT_REQUESTS || null,
+    saturated: MAX_CONCURRENT_REQUESTS > 0 && inFlightRequests >= MAX_CONCURRENT_REQUESTS,
+    upstreamPool: UPSTREAM_POOL,
+  };
+}
+const concurrencyGuard = (req, res, next) => {
+  if (!(MAX_CONCURRENT_REQUESTS > 0)) return next();
+  if (inFlightRequests >= MAX_CONCURRENT_REQUESTS) {
+    res.setHeader("Retry-After", "1");
+    return res.status(503).json({ error: { type: "ServiceUnavailableError", message: "Gateway instance is at capacity. Retry shortly.", requestId: res.locals?.requestId } });
+  }
+  inFlightRequests += 1;
+  let released = false;
+  const release = () => { if (!released) { released = true; inFlightRequests = Math.max(0, inFlightRequests - 1); } };
+  res.on("finish", release);
+  res.on("close", release);
+  next();
 };
 
 // PER-ROUTE BODY SIZE. express.json applies one global 25mb ceiling, which
@@ -538,7 +636,7 @@ const actionFor = (req, p) => {
   // so anything else is collapsed to the safe non-streaming default.
   return action === "streamGenerateContent" || action === "generateContent" ? action : "generateContent";
 };
-const candidates = (model, p) => routes().filter(r => r.id === model && r.protocol === p && r.enabled !== false).sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100));
+const candidates = (model, p) => getCandidateIndex().get(`${model}|${p}`) || [];
 
 // SSRF GUARD: every proxied request and every discovery poll fetches a URL
 // built from operator-configured env vars. If an attacker could ever inject
@@ -943,7 +1041,7 @@ const defer = (p) => {
   } catch {}
 };
 
-async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider) {
+async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, circuitPrechecked = false) {
   const key = process.env[r.upstreamApiKeyEnv];
   if (!key) {
     // Config error, not an upstream failure: handle()'s catch skips breaker/
@@ -968,8 +1066,11 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider) 
   // can't multiply one request's failures across several provider rows.
   const breakerId = cbProvider || provider;
 
-  // Circuit breaker check
-  if (await isCircuitOpen(breakerId, model)) {
+  // Circuit breaker check. handle() pre-checks once per request and passes
+  // circuitPrechecked=true so the fallback loop does not re-pay a DB read
+  // per candidate; the check still runs here whenever proxy() is entered
+  // without that pre-check (direct calls, single-candidate paths).
+  if (!circuitPrechecked && (await isCircuitOpen(breakerId, model))) {
     // Record the attempt (status 0 = rejected before any upstream response)
     // so it is visible in the model's own row, but do NOT count it as an
     // upstream error: nothing reached the provider, so inflating
@@ -1158,7 +1259,18 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider) 
         for (const line of lines)
           if (line.startsWith("data:") && line.slice(5).trim() !== "[DONE]")
             try { usage = mergeUsage(usage, usageOf(JSON.parse(line.slice(5).trim()))); } catch {}
-        res.write(value);
+        // Backpressure: if the client socket is saturated, wait for drain
+        // instead of buffering the whole stream in memory. Without this a
+        // slow client + fast provider turns into unbounded heap growth on
+        // long generations. isAborted above still cuts the loop promptly;
+        // drain also resolves on close so a gone client cannot hang us.
+        if (!res.write(value)) {
+          await new Promise((resolve) => {
+            const done = () => { res.off("drain", done); res.off("close", done); resolve(); };
+            res.once("drain", done);
+            res.once("close", done);
+          });
+        }
       }
       // Flush any trailing partial line left in the buffer after the stream ends.
       if (buffer.startsWith("data:") && buffer.slice(5).trim() !== "[DONE]")
@@ -1215,7 +1327,8 @@ async function handle(req, res) {
   // already received and every log line from here on agree. Falling back to a
   // fresh id keeps this correct even if handle() is ever invoked without that
   // middleware (e.g. mounted directly in a test).
-  const id = res.locals?.requestId || `gw_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  requestIdCounter = (requestIdCounter + 1) >>> 0;
+  const id = res.locals?.requestId || `gw_${Date.now()}_${requestIdCounter.toString(36).padStart(6, "0")}`;
   const p = protocol(req.path);
   const isPlainText = typeof req.body === "string" && req.is("text/*");
   let model = modelFor(req, p);
@@ -1265,6 +1378,11 @@ async function handle(req, res) {
   // primary outage silently opens the backup's circuit too (cascading
   // failover death). A single-route model behaves exactly as before.
   const cbProvider = `model:${model}`;
+  // Breaker identity is per-model, so one check guards the whole chain.
+  // breakerChecked flips on the first viable candidate (see below); until
+  // then proxy() still performs its own check per attempt.
+  let breakerChecked = false;
+  let firstViableIndex = -1;
   for (let i = 0; i < available.length; i++) {
     // A previous candidate already sent headers (and possibly streamed
     // partial body bytes) to the real client before failing mid-stream.
@@ -1284,17 +1402,27 @@ async function handle(req, res) {
       otherFailures += 1;
       continue;
     }
-    // isCircuitOpen() is guaranteed to never throw (fails open internally
-    // in metrics-store.js) -- this bare await used to be the actual cause
-    // of real requests hanging until Vercel's 300s function timeout during
-    // a 2026-08-27 Upstash rate-limit incident, since it sat outside the
-    // try/catch below with nothing to catch a raw Redis error escaping it.
-    if (available.length > 1 && (await isCircuitOpen(cbProvider, model))) {
-      openCircuitRejections += 1;
-      continue; // skip open circuits if alternatives exist
+    // Single breaker check per fallback chain, lazily on first viable
+    // candidate: identity is per-model (cbProvider), so re-checking per
+    // candidate only re-paid a DB read. isCircuitOpen() never throws
+    // (fails open internally); existing comment below explains why this
+    // bare await must stay throw-safe.
+    if (available.length > 1 && !breakerChecked) {
+      breakerChecked = true;
+      firstViableIndex = i;
+      // isCircuitOpen() is guaranteed to never throw (fails open internally
+      // in metrics-store.js) -- this bare await used to be the actual cause
+      // of real requests hanging until Vercel's 300s function timeout during
+      // a 2026-08-27 Upstash rate-limit incident, since it sat outside the
+      // try/catch below with nothing to catch a raw Redis error escaping it.
+      if (await isCircuitOpen(cbProvider, model)) {
+        openCircuitRejections += available.length - i;
+        break; // all remaining candidates share this open breaker
+      }
     }
     try {
-      await proxy(req, res, r, p, model, action, id, i > 0, cbProvider);
+      const skipProxyCheck = breakerChecked && i === firstViableIndex;
+      await proxy(req, res, r, p, model, action, id, i > 0, cbProvider, skipProxyCheck);
       return;
     } catch (e) {
       // proxy() owns ALL breaker/metrics recording for real upstream failures
@@ -1314,17 +1442,42 @@ async function handle(req, res) {
       } else {
         failures.push(`${provider}: ${redactUpstreamDetail(e.message)}`);
         console.error(JSON.stringify({ type: "upstream_failure", requestId: id, model, protocol: p, provider, error: e.message }));
-        if (e.circuitOpen) openCircuitRejections += 1;
-        else otherFailures += 1;
+        if (e.circuitOpen) {
+          openCircuitRejections += 1;
+        } else {
+          otherFailures += 1;
+          // Stop the chain the moment this attempt trips the shared
+          // per-model breaker. recordBreakerFailure is deferred but the
+          // local overlay updates synchronously; give it a few microtask
+          // turns to land, then re-read (cache-served) before spending
+          // another candidate. Preserves the exact threshold semantics:
+          // the attempt that reaches CB_THRESHOLD is the last upstream call.
+          if (available.length > 1 && i + 1 < available.length) {
+            for (let spin = 0; spin < 5; spin += 1) {
+              await Promise.resolve();
+              if (await isCircuitOpen(cbProvider, model)) {
+                openCircuitRejections += available.length - (i + 1);
+                break;
+              }
+            }
+            if (openCircuitRejections > 0 && otherFailures > 0) {
+              // Chain just tripped mid-request: remaining candidates would
+              // only be circuit-rejected. Account them and stop; final
+              // status stays 502 because real upstream failures occurred.
+              break;
+            }
+          }
+        }
       }
     }
   }
   // Persist this request's queued metrics. On Vercel this registers the
   // window flush with the invocation's waitUntil so the runtime stays alive
   // until the batch containing this request's events is written; on
-  // long-lived processes it flushes immediately (a no-op when the queue is
-  // empty). See metrics-store.js's micro-batcher.
-  defer(flushPendingWrites());
+  // long-lived Rimbra processes scheduleWindowFlush() coalesces concurrent
+  // requests into one flush per METRICS_FLUSH_MS window instead of a full
+  // bucket write per request. See metrics-store.js's micro-batcher.
+  defer(scheduleWindowFlush());
   if (!res.headersSent) {
     if (openCircuitRejections > 0 && otherFailures === 0) {
       // Every candidate was refused locally by its circuit breaker -- no
@@ -1373,12 +1526,19 @@ app.get("/health/live", (_req, res) => {
 // request time.
 app.get("/health/ready", (_req, res) => {
   const allRoutes = routes();
-  const ready = allRoutes.length > 0;
+  const load = gatewayLoadSnapshot();
+  // Autoscale signal: an instance at its concurrency ceiling reports not
+  // ready so the platform routes NEW work to a fresher replica instead of
+  // continuing to pile onto this one. In-flight requests are unaffected
+  // (readiness only gates admission). Inert unless MAX_CONCURRENT_REQUESTS set.
+  const saturated = load.saturated;
+  const ready = allRoutes.length > 0 && !saturated;
   res.status(ready ? 200 : 503).json({
     ok: ready,
-    status: ready ? "ready" : "no-routes",
+    status: saturated ? "saturated" : ready ? "ready" : "no-routes",
     routes: allRoutes.length,
     routedModels: [...new Set(allRoutes.map(r => r.id))].length,
+    load,
     // Build identity so an operator can tell which deploy is actually serving
     // instead of matching timestamps by hand. GIT_SHA / VERCEL_GIT_COMMIT_SHA
     // are injected by the platform; the rest fall back rather than lying.
@@ -1414,6 +1574,7 @@ app.get("/health", async (_req, res) => {
     activeRequests,
     activeStreams,
     metricsBackend: usingDb() ? "postgres" : "in-memory (single instance only)",
+    load: gatewayLoadSnapshot(),
     version: process.env.GATEWAY_VERSION || undefined,
     gitSha: process.env.GIT_SHA || process.env.VERCEL_GIT_COMMIT_SHA || undefined,
     bootedAt: new Date(startTime).toISOString(),
@@ -1529,8 +1690,12 @@ function resolvedCostFor(r) {
 }
 
 app.get("/v1/models", modelsAuth, (_req, res) => {
+  const allRoutes = routes();
+  if (modelsPayloadCache.source === allRoutes && modelsPayloadCache.payload) {
+    return res.json(modelsPayloadCache.payload);
+  }
   const grouped = new Map();
-  for (const route of routes().filter((route) => route.enabled !== false)) {
+  for (const route of allRoutes.filter((route) => route.enabled !== false)) {
     let entry = grouped.get(route.id);
     if (!entry) {
       entry = { id: route.id, object: "model", name: route.name || route.id, owned_by: route.provider || "gateway", protocols: [], context_window: route.context_window, cost: resolvedCostFor(route), _routesByProtocol: new Map(), _allRoutes: [] };
@@ -1547,13 +1712,15 @@ app.get("/v1/models", modelsAuth, (_req, res) => {
     const { _routesByProtocol, _allRoutes, ...publicEntry } = entry;
     return { ...publicEntry, reasoning: aggregateReasoningMetadata(_allRoutes), reasoning_by_protocol };
   });
-  res.json({ object: "list", data });
+  const payload = { object: "list", data };
+  modelsPayloadCache = { source: allRoutes, payload };
+  res.json(payload);
 });
 
-app.post("/v1/chat/completions", auth, spendLimitGuard, bodySizeGuard, handle);
-app.post("/v1/responses", auth, spendLimitGuard, bodySizeGuard, handle);
-app.post("/v1/messages", auth, spendLimitGuard, bodySizeGuard, handle);
-app.post("/v1beta/models/:modelAction", auth, spendLimitGuard, bodySizeGuard, handle);
+app.post("/v1/chat/completions", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
+app.post("/v1/responses", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
+app.post("/v1/messages", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
+app.post("/v1beta/models/:modelAction", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
 
 app.get("/v1/debug/routes", metricsAuth, (_req, res) => {
   res.json({
@@ -1691,6 +1858,11 @@ if (!process.env.VERCEL) {
   // clients cannot hold headers forever; an idle keep-alive socket still
   // times out normally. Vercel enforces its own maxDuration regardless.
   server.requestTimeout = 0;
+  // Keep-alive tuning for autoscaled Rimbra replicas behind a load balancer:
+  // reuse inbound sockets instead of paying a TCP+TLS handshake per request,
+  // and bound how long an idle socket is held. headersTimeout stays default.
+  server.keepAliveTimeout = Math.max(1000, Number(process.env.SERVER_KEEPALIVE_MS || 65000));
+  server.headersTimeout = Math.max(server.keepAliveTimeout + 1000, Number(process.env.SERVER_HEADERS_TIMEOUT_MS || 66000));
 
   // STABILITY: graceful shutdown for the self-hosted/Docker path. On SIGTERM
   // (docker stop, orchestrator rollout) stop accepting new connections, give
@@ -1707,9 +1879,12 @@ if (!process.env.VERCEL) {
       server.closeAllConnections?.();
       process.exit(0);
     }, Number(process.env.SHUTDOWN_GRACE_MS || 30000)).unref();
-    server.close((err) => {
+    server.close(async (err) => {
       clearTimeout(forceTimer);
       if (err) { console.error(JSON.stringify({ type: "shutdown_error", error: err.message })); process.exit(1); }
+      // Drain the final metrics window before exit so a rolling deploy /
+      // scale-in does not lose the last batch of usage+spend records.
+      try { await flushPendingWrites(); } catch {}
       console.log(JSON.stringify({ type: "shutdown_complete" }));
       process.exit(0);
     });

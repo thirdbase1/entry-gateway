@@ -666,6 +666,49 @@ export function flushPendingWrites() {
   return run;
 }
 
+// Time-windowed flush for the long-lived (non-serverless) hot path.
+//
+// WHY: server.js calls flushPendingWrites() after every request to keep its
+// waitUntil guarantee on Vercel. On a long-running Rimbra/Docker process that
+// call became the dominant cost under load: each request forced a full
+// per-bucket flush (~40 statements) instead of sharing one window's batch,
+// turning the micro-batcher into a per-request serializer. This coalesces
+// concurrent callers into at most one flush per METRICS_FLUSH_MS window: the
+// first caller arms a timer, later callers within the window attach to the
+// same scheduled flush, and the promise resolves only after its events are
+// written. On Vercel we keep the eager path (waitUntil semantics must not
+// wait for a timer that may never fire in a frozen invocation) — detected
+// via the platform env var, same signal server.js uses for app.listen().
+let windowFlushTimer = null;
+let windowFlushWaiters = [];
+let windowFlushScheduledAt = 0;
+export function scheduleWindowFlush() {
+  if (process.env.VERCEL) {
+    // Serverless: eager flush (see above). Returns the real flush promise.
+    return flushPendingWrites();
+  }
+  const now = Date.now();
+  const hasPending = pendingBuckets.size || pendingDaily.size || pendingLeases.size || pendingLeaseDeletes.size;
+  if (!hasPending && !windowFlushTimer) return Promise.resolve();
+  return new Promise((resolve) => {
+    windowFlushWaiters.push(resolve);
+    if (windowFlushTimer) return; // already armed for this window
+    // Arm at most one timer per window. Events arriving during the window
+    // join this waiter set and are included in the snapshot taken when the
+    // timer fires (performFlush drains whatever is pending at that moment).
+    const delay = Math.max(0, METRICS_FLUSH_MS - (now - windowFlushScheduledAt));
+    windowFlushScheduledAt = now;
+    windowFlushTimer = setTimeout(async () => {
+      windowFlushTimer = null;
+      const waiters = windowFlushWaiters;
+      windowFlushWaiters = [];
+      try { await flushPendingWrites(); } catch {}
+      for (const w of waiters) w();
+    }, delay);
+    windowFlushTimer.unref?.();
+  });
+}
+
 // Safety net for events enqueued outside a request lifecycle (local dev,
 // tests, CLI usage): flush about once a second while anything is pending.
 // unref'd so it never keeps a process or serverless invocation alive.
@@ -920,6 +963,39 @@ function cbMemKey(provider, model) {
   return circuitBreakerKey(provider, model);
 }
 
+// ─── Circuit-breaker read cache (cross-instance freshness window) ───────────
+// Every proxied request and every fallback candidate used to pay a Neon
+// round-trip per check (handle() + proxy() back-to-back per attempt). With a
+// TTL cache keyed by the normalized breaker identity, that drops to at most
+// one read per key per window per instance, while still picking up another
+// instance's trip within CB_READ_CACHE_MS. Local state-changing writes
+// (recordBreaker*) already update the overlay synchronously, so this
+// instance-side freshness is unaffected. Env-tunable; 0 disables the
+// cross-instance cache (local overlay still applies within a request path
+// that has itself recorded a transition).
+const CB_READ_CACHE_MS = Math.max(0, Number(process.env.CB_READ_CACHE_MS ?? 5000));
+const cbReadCache = new Map(); // key -> { value, at }
+function cbCacheGet(key) {
+  if (!(CB_READ_CACHE_MS > 0)) return null;
+  const hit = cbReadCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= CB_READ_CACHE_MS) { cbReadCache.delete(key); return null; }
+  return hit.value;
+}
+function cbCacheSet(key, value) {
+  if (!(CB_READ_CACHE_MS > 0)) return;
+  cbReadCache.set(key, { value: { ...value }, at: Date.now() });
+  // Bound growth: one entry per model is tiny, but a pathological model-id
+  // spray must not turn this into an unbounded Map. Evicting the oldest
+  // insertion is sufficient (Map preserves insertion order).
+  const MAX_CB_CACHE = 1024;
+  while (cbReadCache.size > MAX_CB_CACHE) {
+    const oldest = cbReadCache.keys().next().value;
+    if (oldest === undefined) break;
+    cbReadCache.delete(oldest);
+  }
+}
+
 export async function getCircuitBreaker(provider, model) {
   const key = cbMemKey(provider, model);
   // Fast path: trust a within-cooldown snapshot written by THIS instance's
@@ -932,9 +1008,13 @@ export async function getCircuitBreaker(provider, model) {
   // instance having tripped this breaker) is still picked up.
   const local = mem.cbs.get(key);
   if (local && Date.now() - (local.updatedAt || 0) < CB_COOLDOWN_MS) return { ...local };
+  const cached = cbCacheGet(key);
+  if (cached) return { ...cached };
   if (!dbUsable()) {
     if (!mem.cbs.has(key)) mem.cbs.set(key, { ...defaultCircuitBreaker(), updatedAt: Date.now() });
-    return { ...mem.cbs.get(key) };
+    const value = { ...mem.cbs.get(key) };
+    cbCacheSet(key, value);
+    return value;
   }
   try {
     await ensureSchema();
@@ -943,14 +1023,20 @@ export async function getCircuitBreaker(provider, model) {
       WHERE provider = ${provider || "unknown"} AND model = ${model || "unknown"}
     `;
     const raw = rows[0];
-    if (!raw) return defaultCircuitBreaker();
-    return {
+    if (!raw) {
+      const value = defaultCircuitBreaker();
+      cbCacheSet(key, value);
+      return value;
+    }
+    const value = {
       state: raw.state,
       failures: Number(raw.failures) || 0,
       openedAt: raw.opened_at ? Number(raw.opened_at) : null,
       threshold: CB_THRESHOLD,
       cooldownMs: CB_COOLDOWN_MS,
     };
+    cbCacheSet(key, value);
+    return value;
   } catch (error) {
     recordDbFailure(error);
     // Fail open: an unreachable circuit-breaker store must never be
@@ -983,6 +1069,7 @@ async function setCircuitState(provider, model, state, failures, openedAt) {
   // new state immediately, independent of whether/when the durable DB write
   // below lands (server.js fire-and-forgets it off the request hot path).
   mem.cbs.set(key, { state, failures, openedAt, updatedAt: Date.now(), threshold: CB_THRESHOLD, cooldownMs: CB_COOLDOWN_MS });
+  cbCacheSet(key, { state, failures, openedAt, threshold: CB_THRESHOLD, cooldownMs: CB_COOLDOWN_MS });
   if (!dbUsable()) return;
   try {
     await ensureSchema();
@@ -1013,6 +1100,7 @@ function incrementLocalCircuitFailure(provider, model) {
     cooldownMs: CB_COOLDOWN_MS,
   };
   mem.cbs.set(key, next);
+  cbCacheSet(key, next);
   return { next, justOpened: shouldOpen && cb.state !== "open" };
 }
 
@@ -1052,6 +1140,7 @@ async function incrementCircuitFailure(provider, model) {
       cooldownMs: CB_COOLDOWN_MS,
     };
     mem.cbs.set(key, next);
+    cbCacheSet(key, next);
     return { next, justOpened: next.state === "open" && next.openedAt === now };
   } catch (error) {
     recordDbFailure(error);

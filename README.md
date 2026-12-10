@@ -128,6 +128,12 @@ The `/metrics` response carries a `definitions` object repeating these rules, so
 | Variable | Default | Purpose |
 |---|---|---|
 | `METRICS_FLUSH_MS` | `200` | Micro-batch window for metrics writes: per-request events merge into per-bucket accumulators and flush as one statement per touched bucket. At 1000 rps this is ~40 statements per window instead of ~6000 single-row writes. Durability is preserved: each request registers the window flush with the serverless `waitUntil`, so a batch containing its events always persists. |
+| `CB_READ_CACHE_MS` | `5000` | Cross-instance circuit-breaker read cache. Breaker checks are served from a short-TTL per-instance cache (and the synchronous local overlay for this instance's own writes), so proxied requests pay at most one breaker DB read per model per window instead of one per fallback candidate. Set `0` to always read Postgres. |
+| `MAX_CONCURRENT_REQUESTS` | unset (off) | Per-replica concurrency shed for autoscaling. When set, the (N+1)th concurrent proxied request on an instance is rejected immediately with `503` + `Retry-After: 1` instead of queueing in memory, and `/health/ready` reports `saturated` so the platform sends new work to a fresh replica. Unset = unlimited (previous behavior). |
+| `UPSTREAM_POOL_CONNECTIONS` | `128` | Per-origin upstream connection pool size (undici `Agent`). Raise for many concurrent streams to one provider; lower to be gentle on provider connection limits. `UPSTREAM_POOL_DISABLE=1` keeps Node defaults. |
+| `UPSTREAM_POOL_KEEPALIVE_MS` | `4000` | Idle upstream socket keep-alive before close. |
+| `SERVER_KEEPALIVE_MS` / `SERVER_HEADERS_TIMEOUT_MS` | `65000` / `66000` | Inbound keep-alive / header timeouts on the long-lived server (Rimbra/Docker). Headers timeout is always kept above keep-alive. |
+| `SHUTDOWN_GRACE_MS` | `30000` | Grace window on SIGTERM/SIGINT (rolling deploy / scale-in) before force-close. The final metrics window is flushed before exit. |
 | `ACTIVE_LEASE_TTL_MS` | `360000` | Lease lifetime for in-flight tracking. Must exceed the longest possible request (Vercel `maxDuration` is 300s); a dropped cleanup write self-heals after this TTL. |
 | `MAX_DAILY_SPEND_USD` | unset (off) | Daily estimated-spend ceiling, enforced server-side on paid routes (see above). |
 | `SPEND_CHECK_TTL_MS` | `15000` | Cache window for the spend-ceiling check. |
@@ -316,6 +322,46 @@ docker run --env-file .env -p 8787:8787 entry-gateway
 ```
 
 Only use upstream keys and models you are authorized to use and comply with their terms.
+
+## Scaling on Rimbra (autoscaling)
+
+The gateway is a long-lived Node process on Rimbra (Docker), not a serverless
+function. It is built to scale horizontally: add replicas and each replica
+stays correct because durable state (metrics, circuit breakers, leases, KV)
+lives in Postgres, while per-replica state is either self-healing (leases) or
+explicitly bounded (rate-limit buckets, concurrency shed).
+
+Recommended autoscaling posture:
+
+1. **Health probes:** point Rimbra at `/health/live` (liveness) and
+   `/health/ready` (readiness). Readiness returns `503` with
+   `status: "saturated"` when the instance is at `MAX_CONCURRENT_REQUESTS`,
+   so new work lands on a fresh replica while in-flight streams finish.
+   The Docker `HEALTHCHECK` already checks both probes.
+2. **Per-replica shed:** set `MAX_CONCURRENT_REQUESTS` (e.g. `256`) per
+   replica so one instance degrades with a fast `503` instead of unbounded
+   memory/queue growth. Leave unset to disable.
+3. **Upstream pooling:** `UPSTREAM_POOL_CONNECTIONS` (default `128`/origin)
+   prevents the default ~10-connection undici pool from serializing
+   concurrent streams to a single provider. Raise/lower to match provider
+   connection limits.
+4. **Metrics batching:** on Rimbra, metric writes coalesce into one flush
+   per `METRICS_FLUSH_MS` window (`scheduleWindowFlush`); on Vercel the
+   eager `waitUntil` flush is preserved. Tune `METRICS_FLUSH_MS` up
+   (e.g. `500`–`1000`) if Postgres write pressure is high — dashboards lag
+   by at most one window.
+5. **Breaker reads:** `CB_READ_CACHE_MS` (default `5000`) bounds breaker DB
+   reads to one per model per window per replica; this instance's own
+   breaker transitions are still visible immediately.
+6. **Graceful scale-in:** SIGTERM drains in-flight streams up to
+   `SHUTDOWN_GRACE_MS`, then flushes the final metrics window before exit,
+   so rolling deploys do not lose usage/spend records.
+7. **Watch:** `/health` and `/metrics` expose `load` (`inFlight`,
+   `maxConcurrent`, `saturated`, upstream pool status) — alert on
+   `saturated` staying true and on `activeRequests` climbing without bound.
+
+Existing clients (same base URL, `GATEWAY_API_KEYS`, model ids, native
+protocols, SSE) need no changes at any replica count.
 
 ## SubQ Savant 1.4
 
