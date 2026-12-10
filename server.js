@@ -252,6 +252,7 @@ const configured = ttlCache(() => [
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_8")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_9")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")),
 ].filter(r => r?.id && r?.upstreamBaseURL).map(r => ({ protocol: "openai-chat", priority: 100, enabled: true, ...r })).map(normalizeRouteFreeId));
 const routes = ttlCache(() => {
   const m = new Map();
@@ -1675,6 +1676,7 @@ validateStartupConfig({
     ["EXTRA_MODEL_ROUTES_JSON_8", parseRouteList("EXTRA_MODEL_ROUTES_JSON_8")],
     ["EXTRA_MODEL_ROUTES_JSON_9", parseRouteList("EXTRA_MODEL_ROUTES_JSON_9")],
     ["EXTRA_MODEL_ROUTES_JSON_10", parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")],
+    ["EXTRA_MODEL_ROUTES_JSON_11", parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")],
   ],
   discoverySources: parseJson("MODEL_DISCOVERY_JSON", []),
 });
