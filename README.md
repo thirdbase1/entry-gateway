@@ -371,3 +371,20 @@ SubQ routes use a dedicated additive slot so existing provider route variables a
 SUBQ_API_KEY=<server-side-secret>
 EXTRA_MODEL_ROUTES_JSON_9=[{"id":"subq-savant-1.4","name":"SubQ Savant 1.4","provider":"subq","protocol":"openai-chat","upstreamBaseURL":"https://api.subq.ai/v1","upstreamModel":"subq-savant-1.4","upstreamApiKeyEnv":"SUBQ_API_KEY","timeoutMs":300000,"context_window":4194304,"cost":{"input":0.10,"output":0.50,"cache_read":0.01},"reasoning":{"supported":true,"efforts":["low","high","max"],"mapping":{"type":"openai_effort"}}}]
 ~~~
+
+## Fireworks Nexus Auto (`auto`)
+
+Fireworks routes use the dedicated additive slot `EXTRA_MODEL_ROUTES_JSON_12` so existing provider route variables are preserved. The same file is committed at [providers/fireworks-nexus.json](providers/fireworks-nexus.json) as the copy-paste source of truth; set it (compacted to one line) server-side in the deployment environment:
+
+~~~text
+FIREWORKS_API_KEY=<server-side-secret>
+EXTRA_MODEL_ROUTES_JSON_12=[{"id":"auto","name":"Fireworks Nexus Auto","provider":"fireworks","protocol":"openai-chat","upstreamBaseURL":"https://api.fireworks.ai/inference/v1","upstreamModel":"auto","upstreamApiKeyEnv":"FIREWORKS_API_KEY","priority":100,"timeoutMs":300000},{"id":"auto","name":"Fireworks Nexus Auto","provider":"fireworks","protocol":"openai-responses","upstreamBaseURL":"https://api.fireworks.ai/inference/v1","upstreamModel":"auto","upstreamApiKeyEnv":"FIREWORKS_API_KEY","priority":100,"timeoutMs":300000},{"id":"auto","name":"Fireworks Nexus Auto","provider":"fireworks","protocol":"anthropic-messages","upstreamBaseURL":"https://api.fireworks.ai/inference/v1","upstreamModel":"auto","upstreamApiKeyEnv":"FIREWORKS_API_KEY","priority":100,"timeoutMs":300000}]
+~~~
+
+Details that matter:
+
+- **Pro/Team can only call `auto`.** Nexus Pro and Team do not include direct access to Fireworks open models: a request naming one (e.g. `glm-latest`, `kimi-k3`) is refused with HTTP 403 — only the Nexus Auto router (`auto`) is accepted. Direct model pinning requires Enterprise. So the public model id and the upstream id are both `auto`, registered once per native protocol (`openai-chat`, `openai-responses`, `anthropic-messages`) because the gateway only routes a request to an upstream configured for the same protocol, and `auto` works unchanged on all three Fireworks APIs.
+- **The served model varies per turn.** `auto` picks a Fireworks open model per user turn (and can use Anthropic/OpenAI models if those provider credentials are supplied). The upstream response `model` field names the model that actually served the turn (e.g. `deepseek-v4p1-flash-1017-ultrafast`, `glm-5p3-flash`) — that is expected, not a config error. No `cost` is set on these routes: pricing depends on which model serves each turn, so spend stays unestimated rather than wrong.
+- **Auth needs no special casing.** The gateway sends the `fw_...` key as `Authorization: Bearer` for Chat Completions/Responses and as `x-api-key` for Messages; Fireworks accepts both (verified live against all three endpoints, 2026-12-15). Keep `FIREWORKS_API_KEY` server-side only — the route JSON references it by env-var name. A Nexus key does not carry over to Fireworks platform features (deployments, fine-tuning), and a platform key does not carry a Nexus plan.
+- **To let `auto` also use Claude/GPT models,** either connect Anthropic/OpenAI Provider Keys on the Fireworks account (no gateway change needed) or add `x-anthropic-api-key` / `x-openai-api-key` to the route's `headers` — those turns then bill to your Anthropic/OpenAI account, not Fireworks. If the account is locked to the US inference region, switch `upstreamBaseURL` to `https://us.api.fireworks.ai/inference/v1` (keep `auto`; it maps to a US twin).
+- `timeoutMs: 300000` matches the SubQ route: a harder `auto` turn can land on a reasoning model, so the 120s default is too tight. On Vercel, `maxDuration` still caps the function regardless of this value.

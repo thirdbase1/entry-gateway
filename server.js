@@ -253,6 +253,13 @@ const keys = ttlCache(() => new Set((process.env.GATEWAY_API_KEYS || "").split("
 // EXTRA_MODEL_ROUTES_JSON_9: dedicated additive slot for SubQ and OpenRouter routes.
 // EXTRA_MODEL_ROUTES_JSON_10: dedicated additive slot for the next model addition.
 // EXTRA_MODEL_ROUTES_JSON_11: dedicated additive slot for the next model addition.
+// EXTRA_MODEL_ROUTES_JSON_12: dedicated additive slot for Fireworks Nexus
+// routes (the `auto` router on all three native protocols). Nexus Pro/Team
+// only accept the `auto` router ID for Fireworks-hosted models -- pinning a
+// specific open model (e.g. glm-latest) returns 403 -- so the public id,
+// upstreamModel, and protocol each get their own route entry, exactly like
+// the freemodel/unimodel Claude pairing in the base config. Keep
+// FIREWORKS_API_KEY server-side; never place the secret in route JSON.
 // Keep provider API keys server-side; never place secrets in route JSON.
 
 // ─── Public model ids: ":free" suffix stripping ──────────────────────────────
@@ -290,6 +297,7 @@ const configured = ttlCache(() => [
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_9")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_12")),
 ].filter(r => r?.id && r?.upstreamBaseURL).map(r => ({ protocol: "openai-chat", priority: 100, enabled: true, ...r })).map(normalizeRouteFreeId));
 const routes = ttlCache(() => {
   const m = new Map();
@@ -1844,6 +1852,7 @@ validateStartupConfig({
     ["EXTRA_MODEL_ROUTES_JSON_9", parseRouteList("EXTRA_MODEL_ROUTES_JSON_9")],
     ["EXTRA_MODEL_ROUTES_JSON_10", parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")],
     ["EXTRA_MODEL_ROUTES_JSON_11", parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")],
+    ["EXTRA_MODEL_ROUTES_JSON_12", parseRouteList("EXTRA_MODEL_ROUTES_JSON_12")],
   ],
   discoverySources: parseJson("MODEL_DISCOVERY_JSON", []),
 });
