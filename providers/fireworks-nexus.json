@@ -8,28 +8,11 @@
     "upstreamModel": "auto",
     "upstreamApiKeyEnv": "FIREWORKS_API_KEY",
     "priority": 100,
-    "timeoutMs": 300000
-  },
-  {
-    "id": "auto",
-    "name": "Fireworks Nexus Auto",
-    "provider": "fireworks",
-    "protocol": "openai-responses",
-    "upstreamBaseURL": "https://api.fireworks.ai/inference/v1",
-    "upstreamModel": "auto",
-    "upstreamApiKeyEnv": "FIREWORKS_API_KEY",
-    "priority": 100,
-    "timeoutMs": 300000
-  },
-  {
-    "id": "auto",
-    "name": "Fireworks Nexus Auto",
-    "provider": "fireworks",
-    "protocol": "anthropic-messages",
-    "upstreamBaseURL": "https://api.fireworks.ai/inference/v1",
-    "upstreamModel": "auto",
-    "upstreamApiKeyEnv": "FIREWORKS_API_KEY",
-    "priority": 100,
-    "timeoutMs": 300000
+    "timeoutMs": 300000,
+    "cost": {
+      "input": 0.1,
+      "output": 0.2,
+      "cache_read": 0.003
+    }
   }
 ]

@@ -1,8 +1,8 @@
 // Guards the Fireworks Nexus registration in providers/fireworks-nexus.json:
 // Nexus Pro/Team only accept the `auto` router ID for Fireworks-hosted
-// models (pinning a specific open model, e.g. glm-latest, returns 403), and
-// the same ID must stay registered once per native protocol so clients can
-// call model "auto" against whichever gateway endpoint they already use.
+// models (pinning a specific open model, e.g. glm-latest, returns 403).
+// Only the openai-chat route is registered (role: "chat response" only), so
+// clients call model "auto" against POST /v1/chat/completions.
 // The key itself is never committed -- routes reference it by env-var name.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -14,20 +14,17 @@ process.env.FIREWORKS_API_KEY = process.env.FIREWORKS_API_KEY || "test-placehold
 const raw = readFileSync(new URL("./providers/fireworks-nexus.json", import.meta.url), "utf8");
 const routes = JSON.parse(raw);
 
-test("fireworks nexus registers auto on all three native protocols", () => {
-  assert.equal(routes.length, 3);
-  assert.deepEqual(
-    routes.map((r) => r.protocol).sort(),
-    ["anthropic-messages", "openai-chat", "openai-responses"],
-  );
-  for (const route of routes) {
-    assert.equal(route.id, "auto");
-    assert.equal(route.upstreamModel, "auto");
-    assert.equal(route.provider, "fireworks");
-    assert.equal(route.upstreamBaseURL, "https://api.fireworks.ai/inference/v1");
-    assert.equal(route.upstreamApiKeyEnv, "FIREWORKS_API_KEY");
-    assert.deepEqual(validateRoute(route, 0), []);
-  }
+test("fireworks nexus registers chat-only auto route", () => {
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].protocol, "openai-chat");
+  const route = routes[0];
+  assert.equal(route.id, "auto");
+  assert.equal(route.upstreamModel, "auto");
+  assert.equal(route.provider, "fireworks");
+  assert.equal(route.upstreamBaseURL, "https://api.fireworks.ai/inference/v1");
+  assert.equal(route.upstreamApiKeyEnv, "FIREWORKS_API_KEY");
+  assert.deepEqual(route.cost, { input: 0.1, output: 0.2, cache_read: 0.003 });
+  assert.deepEqual(validateRoute(route, 0), []);
 });
 
 test("fireworks route json carries no literal secret", () => {
