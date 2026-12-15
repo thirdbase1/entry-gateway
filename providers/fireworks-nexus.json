@@ -9,6 +9,7 @@
     "upstreamApiKeyEnv": "FIREWORKS_API_KEY",
     "priority": 100,
     "timeoutMs": 300000,
+    "context_window": 1048576,
     "cost": {
       "input": 0.1,
       "output": 0.2,

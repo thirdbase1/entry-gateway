@@ -24,6 +24,7 @@ test("fireworks nexus registers chat-only auto route", () => {
   assert.equal(route.upstreamBaseURL, "https://api.fireworks.ai/inference/v1");
   assert.equal(route.upstreamApiKeyEnv, "FIREWORKS_API_KEY");
   assert.deepEqual(route.cost, { input: 0.1, output: 0.2, cache_read: 0.003 });
+  assert.equal(route.context_window, 1048576);
   assert.deepEqual(validateRoute(route, 0), []);
 });
 
