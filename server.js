@@ -1760,15 +1760,7 @@ app.get("/v1/models", modelsAuth, (_req, res) => {
   for (const route of allRoutes.filter((route) => route.enabled !== false)) {
     let entry = grouped.get(route.id);
     if (!entry) {
-      const schedule = scheduleOfRoute(route);
       entry = { id: route.id, object: "model", name: route.name || route.id, owned_by: route.provider || "gateway", protocols: [], context_window: route.context_window, cost: resolvedCostFor(route, now), _routesByProtocol: new Map(), _allRoutes: [] };
-      // Expose the active regime + full schedule so consumers can display
-      // "off-peak now, peak at 01:00 UTC" and price upcoming turns correctly
-      // from one payload. pricing_tier is null (base) when no tier matches.
-      if (schedule && route.cost) {
-        entry.pricing_tier = applyTimeTier(route.cost, schedule, now).tierName;
-        entry.pricing_schedule = schedule;
-      }
       grouped.set(route.id, entry);
     }
     if (!entry.protocols.includes(route.protocol)) entry.protocols.push(route.protocol);

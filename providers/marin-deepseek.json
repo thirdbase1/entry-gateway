@@ -11,15 +11,22 @@
     "timeoutMs": 300000,
     "context_window": 1048576,
     "cost": {
-      "input": 0.0182,
-      "output": 0.0714,
-      "cache_read": 0.0018
+      "input": 0.3,
+      "output": 1.2,
+      "cache_read": 0.006
     },
     "reasoning": {
       "supported": true,
-      "efforts": ["none", "low", "high", "max"],
+      "efforts": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
       "default_effort": "high",
-      "mapping": { "type": "openai_effort" }
+      "mapping": {
+        "type": "openai_effort"
+      }
     }
   }
 ]

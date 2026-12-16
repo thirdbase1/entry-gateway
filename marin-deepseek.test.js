@@ -10,9 +10,11 @@
 //   - https://docs.marin.io/api/behavior.md (reasoning_effort: "none" turns
 //     reasoning off on models that allow it; chat_template_kwargs
 //     {enable_thinking:false} is the other off switch)
-// An earlier revision of this route used DeepSeek list prices + a peak/off-
-// peak schedule; that was wrong for Marin (they bill flat, and at their own
-// rates), so the route is now flat-priced with reasoning controls only.
+// Pricing follows the OPERATOR's explicit instruction: official DeepSeek
+// V4.1 Flash peak/off-peak rates (peak $0.30/$1.20/$0.006, off-peak
+// $0.15/$0.60/$0.003 per 1M). The route JSON keeps the SAME SHAPE as the old
+// provider JSON (no schedule field); the engine recognises this model and
+// applies the official schedule (pricing-schedule.js).
 //
 // Same discipline as the rest of this repo: node:test + node:http only, no
 // new dependencies.
@@ -23,6 +25,7 @@ import { readFileSync } from "node:fs";
 import { validateRoute } from "./config-validation.js";
 import { reasoningMetadata, applyReasoningConfig } from "./reasoning.js";
 
+process.env.VERCEL = "1"; // import server.js without app.listen()
 process.env.MARIN_API_KEY = process.env.MARIN_API_KEY || "test-placeholder-not-a-real-key";
 process.env.GATEWAY_API_KEYS = process.env.GATEWAY_API_KEYS || "marin-test-gateway-key";
 
@@ -33,11 +36,13 @@ const route = routes[0];
 const at = (iso) => Date.parse(iso);
 
 // Fixed usage: 1M uncached input, 2M cached input, 0.5M output.
-// Flat Marin rates: 1*0.0182 + 2*0.0018 + 0.5*0.0714 = 0.0182 + 0.0036 + 0.0357 = 0.0575
+// Peak:     1*0.30 + 2*0.006 + 0.5*1.20 = 0.30 + 0.012 + 0.60 = 0.912
+// Off-peak: 1*0.15 + 2*0.003 + 0.5*0.60 = 0.15 + 0.006 + 0.30 = 0.456
 const USAGE = { input: 3_000_000, cache_read: 2_000_000, cache_write: 0, output: 500_000 };
-const EXPECTED_USD = 0.0575;
+const EXPECTED_PEAK = 0.912;
+const EXPECTED_OFF_PEAK = 0.456;
 
-test("marin registration: chat-only, flat Marin prices, flat (no schedule/peak), no literal secret", () => {
+test("marin registration: chat-only, old JSON shape, official DeepSeek peak base, no schedule field, no literal secret", () => {
   assert.equal(routes.length, 1);
   assert.equal(route.protocol, "openai-chat");
   assert.equal(route.id, "deepseek-v4.1-flash-1214");
@@ -46,9 +51,9 @@ test("marin registration: chat-only, flat Marin prices, flat (no schedule/peak),
   assert.equal(route.upstreamBaseURL, "https://fabric.marin.io/v1");
   assert.equal(route.upstreamApiKeyEnv, "MARIN_API_KEY");
   assert.equal(route.context_window, 1048576);
-  // Marin-published flat prices (docs.marin.io/api/pricing.md, since 2026-12-15).
-  assert.deepEqual(route.cost, { input: 0.0182, output: 0.0714, cache_read: 0.0018 });
-  // Marin bills flat: no time-tiered schedule on this route.
+  // Official DeepSeek V4.1 Flash PEAK rates (base = safest regime).
+  assert.deepEqual(route.cost, { input: 0.3, output: 1.2, cache_read: 0.006 });
+  // Same JSON shape as the old provider routes: no schedule field on the route.
   assert.equal(route.pricing_schedule, undefined);
   assert.ok(!/fw_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{10,}/.test(raw), "route JSON must reference the key by env-var name only");
   assert.deepEqual(validateRoute(route, 0), []);
@@ -76,22 +81,23 @@ test("marin reasoning: optional, openai_effort mapping, documented controls", ()
   assert.equal("reasoning_effort" in stripped, false);
 });
 
-test("costOf bills flat Marin rates regardless of time of day", async () => {
-  process.env.VERCEL = "1"; // import server.js without app.listen()
+test("costOf applies the official DeepSeek peak/off-peak schedule automatically", async () => {
   const { costOf } = await import("./server.js");
-  for (const iso of ["2026-12-14T02:00:00Z", "2026-12-14T12:00:00Z", "2026-12-19T02:00:00Z"]) {
-    const cost = costOf(route, USAGE, at(iso));
-    assert.ok(Math.abs(cost - EXPECTED_USD) < 1e-9, `${iso}: expected ${EXPECTED_USD}, got ${cost}`);
-  }
+  const peak = costOf(route, USAGE, at("2026-12-14T02:00:00Z")); // Mon 02:00 UTC (peak)
+  const offPeak = costOf(route, USAGE, at("2026-12-14T12:00:00Z")); // Mon 12:00 UTC (off-peak)
+  const weekend = costOf(route, USAGE, at("2026-12-19T02:00:00Z")); // Sat (off-peak all day)
+  assert.ok(Math.abs(peak - EXPECTED_PEAK) < 1e-9, `peak expected ${EXPECTED_PEAK}, got ${peak}`);
+  assert.ok(Math.abs(offPeak - EXPECTED_OFF_PEAK) < 1e-9, `off-peak expected ${EXPECTED_OFF_PEAK}, got ${offPeak}`);
+  assert.ok(Math.abs(peak / offPeak - 2) < 1e-9, "peak must be exactly 2x off-peak");
+  assert.ok(Math.abs(weekend - EXPECTED_OFF_PEAK) < 1e-9, "weekend must be off-peak");
 });
 
-test("resolvedCostFor exposes the flat Marin rates", async () => {
+test("resolvedCostFor exposes the price in force now (peak vs off-peak)", async () => {
   const { resolvedCostFor } = await import("./server.js");
-  const cost = resolvedCostFor(route, at("2026-12-14T02:00:00Z"));
-  assert.deepEqual(
-    { input: cost.input, output: cost.output, cache_read: cost.cache_read },
-    { input: 0.0182, output: 0.0714, cache_read: 0.0018 },
-  );
+  const peak = resolvedCostFor(route, at("2026-12-14T02:00:00Z"));
+  const off = resolvedCostFor(route, at("2026-12-14T12:00:00Z"));
+  assert.deepEqual({ input: peak.input, output: peak.output, cache_read: peak.cache_read }, { input: 0.3, output: 1.2, cache_read: 0.006 });
+  assert.deepEqual({ input: off.input, output: off.output, cache_read: off.cache_read }, { input: 0.15, output: 0.6, cache_read: 0.003 });
 });
 
 function listen(server) {
@@ -136,7 +142,7 @@ async function bootWithMock(t) {
   return gwPort;
 }
 
-test("HTTP: /v1/models exposes flat cost + reasoning metadata; chat proxies through", async (t) => {
+test("HTTP: /v1/models keeps the old payload shape (cost follows regime) + reasoning metadata + chat proxies through", async (t) => {
   const port = await bootWithMock(t);
   const base = `http://127.0.0.1:${port}`;
 
@@ -146,11 +152,14 @@ test("HTTP: /v1/models exposes flat cost + reasoning metadata; chat proxies thro
   const entry = (models.data || []).find((m) => m.id === "deepseek-v4.1-flash-1214");
   assert.ok(entry, "marin model must appear in /v1/models");
   assert.equal(entry.context_window, 1048576);
-  assert.deepEqual(
-    { input: entry.cost.input, output: entry.cost.output, cache_read: entry.cost.cache_read },
-    { input: 0.0182, output: 0.0714, cache_read: 0.0018 },
-  );
-  assert.equal(entry.pricing_tier, undefined, "flat-priced route exposes no time tier");
+  // Price in force now: peak base or the official off-peak rates.
+  const liveInput = entry.cost.input;
+  assert.ok(liveInput === 0.3 || liveInput === 0.15, `unexpected live input price ${liveInput}`);
+  if (liveInput === 0.15) assert.deepEqual({ o: entry.cost.output, c: entry.cost.cache_read }, { o: 0.6, c: 0.003 });
+  if (liveInput === 0.3) assert.deepEqual({ o: entry.cost.output, c: entry.cost.cache_read }, { o: 1.2, c: 0.006 });
+  // Old payload shape preserved: no extra pricing_* keys added.
+  assert.equal(entry.pricing_tier, undefined);
+  assert.equal(entry.pricing_schedule, undefined);
   assert.equal(entry.reasoning?.supported, true);
   assert.deepEqual(entry.reasoning?.efforts, ["none", "low", "high", "max"]);
   assert.equal(entry.reasoning_by_protocol?.["openai-chat"]?.supported, true);

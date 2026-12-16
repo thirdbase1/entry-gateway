@@ -34,7 +34,7 @@ export const RATE_KEYS = ["input", "output", "cache_read", "cache_write"];
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SCHEDULE_KEYS = new Set(["timezone", "tiers"]);
-const TIER_KEYS = new Set(["name", "days", "windows", "exclude_dates", "multiplier", "rates"]);
+const TIER_KEYS = new Set(["name", "days", "windows", "exclude_dates", "include_dates", "multiplier", "rates"]);
 
 const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
@@ -45,6 +45,16 @@ export function parseTimeToMinutes(value) {
   const m = TIME_RE.exec(value);
   if (!m) return null;
   return Number(m[1]) * 60 + Number(m[2]);
+}
+
+/** Strict "YYYY-MM-DD": format AND a real calendar date (rejects 2026-02-30). */
+export function isRealDateString(value) {
+  if (typeof value !== "string") return false;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!m) return false;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 
 /** True iff `tz` is a timezone Intl accepts ("UTC" or any IANA name). */
@@ -103,11 +113,77 @@ function zonedParts(tz, nowMs) {
   };
 }
 
-/** The schedule a route carries: route-level wins over cost-nested. */
+// ─── Built-in provider schedules ─────────────────────────────────────────────
+// Official DeepSeek V4.1 Flash peak/off-peak pricing (api-docs.deepseek.com/
+// quick_start/pricing, verified 2026-12-16). Peak hours are 01:00-04:00 and
+// 06:00-10:00 UTC Mon-Fri (09:00-12:00 / 14:00-18:00 Asia/Shanghai); weekends
+// and Chinese public holidays are off-peak all day. Off-peak is exactly 50%
+// of peak. Official 2026 China holiday schedule (State Council notice): the
+// dates below are weekday holidays; the six make-up working weekends stay at
+// peak via exclude_dates on the weekend tier.
+//
+// The route JSON stays the SAME SHAPE as every other provider (no schedule
+// field needed) -- the engine recognises this model and prices it with the
+// official peak/off-peak schedule. Base `cost` on the route is the PEAK price
+// (the safe/highest regime): any failure falls back to peak, never a silent
+// discount.
+const CN_HOLIDAYS_2026_WEEKDAYS = [
+  "2026-01-01", "2026-01-02",
+  "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20",
+  "2026-04-06",
+  "2026-05-01", "2026-05-04", "2026-05-05",
+  "2026-06-19",
+  "2026-09-25",
+  "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+];
+const CN_MAKEUP_WEEKENDS_2026 = ["2026-01-04", "2026-02-14", "2026-02-28", "2026-05-09", "2026-09-20", "2026-10-10"];
+
+// Official DeepSeek V4.1 Flash off-peak rates (USD per 1M tokens) -- absolute
+// numbers, NOT derived from the peak base by arithmetic.
+const OFF_PEAK_RATES = { input: 0.15, output: 0.6, cache_read: 0.003 };
+
+export const DEEPSEEK_PEAK_OFFPEAK_SCHEDULE = {
+  timezone: "UTC",
+  tiers: [
+    {
+      name: "off-peak-holiday",
+      days: [1, 2, 3, 4, 5],
+      include_dates: CN_HOLIDAYS_2026_WEEKDAYS,
+      windows: [{ start: "00:00", end: "12:00" }, { start: "12:00", end: "00:00" }],
+      rates: OFF_PEAK_RATES,
+    },
+    {
+      name: "off-peak",
+      windows: [
+        { start: "00:00", end: "01:00" },
+        { start: "04:00", end: "06:00" },
+        { start: "10:00", end: "00:00" },
+      ],
+      rates: OFF_PEAK_RATES,
+    },
+    {
+      name: "off-peak-weekend",
+      days: [0, 6],
+      exclude_dates: CN_MAKEUP_WEEKENDS_2026,
+      windows: [{ start: "00:00", end: "12:00" }, { start: "12:00", end: "00:00" }],
+      rates: OFF_PEAK_RATES,
+    },
+  ],
+};
+
+/** Model ids that carry the official DeepSeek peak/off-peak schedule. */
+function isDeepSeekV41FlashRoute(route) {
+  if (!route || typeof route !== "object") return false;
+  const model = String(route.upstreamModel || route.id || "").toLowerCase();
+  return model === "deepseek-v4.1-flash-1214" || model === "deepseek-v4.1-flash";
+}
+
+/** The schedule a route carries: explicit route-level, cost-nested, or built-in. */
 export function scheduleOfRoute(route) {
   if (!route || typeof route !== "object") return null;
   if (route.pricing_schedule !== undefined) return route.pricing_schedule;
   if (isPlainObject(route.cost) && route.cost.pricing_schedule !== undefined) return route.cost.pricing_schedule;
+  if (isDeepSeekV41FlashRoute(route)) return DEEPSEEK_PEAK_OFFPEAK_SCHEDULE;
   return null;
 }
 
@@ -132,7 +208,10 @@ function tierIsUsable(tier) {
     if (start === null || end === null || start === end) return false;
   }
   if (tier.exclude_dates !== undefined) {
-    if (!Array.isArray(tier.exclude_dates) || !tier.exclude_dates.every((d) => typeof d === "string" && DATE_RE.test(d))) return false;
+    if (!Array.isArray(tier.exclude_dates) || !tier.exclude_dates.every(isRealDateString)) return false;
+  }
+  if (tier.include_dates !== undefined) {
+    if (!Array.isArray(tier.include_dates) || !tier.include_dates.every(isRealDateString)) return false;
   }
   return true;
 }
@@ -162,6 +241,9 @@ export function activeTierFor(schedule, nowMs = Date.now()) {
   }
   for (const tier of schedule.tiers) {
     if (!tierIsUsable(tier)) continue;
+    // include_dates is an allowlist: when present the tier matches ONLY on
+    // those dates; exclude_dates then suspends even an included date.
+    if (Array.isArray(tier.include_dates) && !tier.include_dates.includes(zoned.date)) continue;
     if (tier.days !== undefined && !tier.days.includes(zoned.weekday)) continue;
     if (Array.isArray(tier.exclude_dates) && tier.exclude_dates.includes(zoned.date)) continue;
     for (const w of tier.windows) {
@@ -366,13 +448,14 @@ export function validatePricingSchedule(schedule, where) {
         if (start !== null && end !== null && start === end) problems.push(`${wat}: "start" and "end" must differ (end is exclusive; end < start means the window crosses midnight)`);
       });
     }
-    if (tier.exclude_dates !== undefined) {
-      if (!Array.isArray(tier.exclude_dates)) {
-        problems.push(`${at}: "exclude_dates" must be an array of "YYYY-MM-DD" dates`);
+    for (const field of ["exclude_dates", "include_dates"]) {
+      if (tier[field] === undefined) continue;
+      if (!Array.isArray(tier[field])) {
+        problems.push(`${at}: "${field}" must be an array of "YYYY-MM-DD" dates`);
       } else {
-        for (const d of tier.exclude_dates) {
-          if (typeof d !== "string" || !DATE_RE.test(d) || Number.isNaN(Date.parse(`${d}T00:00:00Z`))) {
-            problems.push(`${at}: exclude_dates entries must be "YYYY-MM-DD" dates, got ${JSON.stringify(d)}`);
+        for (const d of tier[field]) {
+          if (!isRealDateString(d)) {
+            problems.push(`${at}: ${field} entries must be real "YYYY-MM-DD" calendar dates, got ${JSON.stringify(d)}`);
           }
         }
       }
