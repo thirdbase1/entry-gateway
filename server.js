@@ -252,13 +252,13 @@ const keys = ttlCache(() => new Set((process.env.GATEWAY_API_KEYS || "").split("
 // EXTRA_MODEL_ROUTES_JSON_8: dedicated additive slot for DPHN routes.
 // EXTRA_MODEL_ROUTES_JSON_9: dedicated additive slot for SubQ and OpenRouter routes.
 // EXTRA_MODEL_ROUTES_JSON_10: dedicated additive slot for the next model addition.
-// EXTRA_MODEL_ROUTES_JSON_11: dedicated additive slot for Fireworks Nexus
+// EXTRA_MODEL_ROUTES_JSON_11: dedicated additive slot for the next model addition.
+// EXTRA_MODEL_ROUTES_JSON_12: dedicated additive slot for Fireworks Nexus
 // routes (chat-responses only: the `auto` router via openai-chat). Nexus
 // Pro/Team only accept the `auto` router ID for Fireworks-hosted models --
 // pinning a specific open model (e.g. glm-latest) returns 403 -- so the
 // public id and upstreamModel are both `auto`. Keep FIREWORKS_API_KEY
 // server-side; never place the secret in route JSON.
-// EXTRA_MODEL_ROUTES_JSON_12: reserved for the next model addition.
 // Keep provider API keys server-side; never place secrets in route JSON.
 
 // ─── Public model ids: ":free" suffix stripping ──────────────────────────────
