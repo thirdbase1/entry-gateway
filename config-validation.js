@@ -21,6 +21,7 @@
 export const KNOWN_PROTOCOLS = new Set(["openai-chat", "openai-responses", "anthropic-messages", "gemini-generate"]);
 export const KNOWN_AUTH_STYLES = new Set(["bearer", "x-api-key", "x-goog-api-key"]);
 import { validateReasoningConfig } from "./reasoning.js";
+import { validatePricingSchedule } from "./pricing-schedule.js";
 
 const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v);
@@ -91,14 +92,25 @@ export function validateRoute(route, index) {
       problems.push(`${where}: "cost" must be an object of per-million-token rates`);
     } else {
       for (const [key, value] of Object.entries(route.cost)) {
-        // Nested context_over_Nk tiers are objects; flat rates are numbers.
+        // Nested context_over_Nk tiers and the pricing_schedule object are
+        // objects; flat rates are numbers. A schedule nested under cost is
+        // validated by the same routine as the route-level form (the engine
+        // reads route-level first, then cost-nested -- see pricing-schedule.js).
         if (/^context_over_\d+k$/i.test(key)) {
           if (!isPlainObject(value)) problems.push(`${where}: cost.${key} must be an object of rate overrides`);
+        } else if (key === "pricing_schedule") {
+          problems.push(...validatePricingSchedule(value, `${where}.cost.pricing_schedule`));
         } else if (!isFiniteNumber(value)) {
           problems.push(`${where}: cost.${key} must be a finite number, got ${JSON.stringify(value)}`);
         }
       }
     }
+  }
+  // Time-tiered (peak/off-peak) pricing, route-level form. The runtime engine
+  // fails soft to base rates on a malformed schedule; this check exists so
+  // the operator sees the problem in startup logs instead of in their bill.
+  if (route.pricing_schedule !== undefined) {
+    problems.push(...validatePricingSchedule(route.pricing_schedule, `${where}.pricing_schedule`));
   }
   if (route.headers !== undefined && !isPlainObject(route.headers)) {
     problems.push(`${where}: "headers" must be an object of header name/value pairs`);

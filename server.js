@@ -22,6 +22,7 @@ import { evaluateSpendLimit, secondsUntilNextWatMidnight } from "./spend-guard.j
 import { getOrCreateCachedContent } from "./gemini-cache.js";
 import { createUpstreamAbort } from "./upstream-abort.js";
 import { validateStartupConfig } from "./config-validation.js";
+import { applyTimeTier, nextPricingBoundaryMs, scheduleOfRoute, tierNameOf } from "./pricing-schedule.js";
 import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js";
 
 // ─── Upstream connection pooling (load) ──────────────────────────────────────
@@ -259,6 +260,10 @@ const keys = ttlCache(() => new Set((process.env.GATEWAY_API_KEYS || "").split("
 // pinning a specific open model (e.g. glm-latest) returns 403 -- so the
 // public id and upstreamModel are both `auto`. Keep FIREWORKS_API_KEY
 // server-side; never place the secret in route JSON.
+// EXTRA_MODEL_ROUTES_JSON_13: dedicated additive slot for Marin (Fabric)
+// routes, starting with DeepSeek V4.1 Flash 1214 -- the first route to use
+// time-tiered `pricing_schedule` (peak/off-peak). Keep MARIN_API_KEY
+// server-side; never place the secret in route JSON.
 // Keep provider API keys server-side; never place secrets in route JSON.
 
 // ─── Public model ids: ":free" suffix stripping ──────────────────────────────
@@ -297,6 +302,7 @@ const configured = ttlCache(() => [
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_12")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_13")),
 ].filter(r => r?.id && r?.upstreamBaseURL).map(r => ({ protocol: "openai-chat", priority: 100, enabled: true, ...r })).map(normalizeRouteFreeId));
 const routes = ttlCache(() => {
   const m = new Map();
@@ -339,7 +345,17 @@ function getCandidateIndex() {
 // handler previously rebuilt grouping + reasoning aggregation per request;
 // SDK clients and dashboards poll this frequently. The payload object is
 // only ever read (JSON-serialized) by res.json(), never mutated.
-let modelsPayloadCache = { source: null, payload: null };
+//
+// TIME-TIER EXPIRY: a payload whose exposed `cost` depends on the current
+// pricing_schedule tier must not outlive the tier boundary after `builtAt`.
+// With no scheduled routes (the overwhelmingly common case) the cache keeps
+// its old identity-only semantics. When any route is scheduled, the payload
+// is rebuilt once the next boundary passes -- computed as `validUntil`
+// (earliest future tier start/end across scheduled routes, capped at 60s so
+// schedule edits/exclusions still propagate promptly). One boundary per
+// route is enough: rebuilds only happen at boundaries, so the following
+// boundary is always recomputed fresh.
+let modelsPayloadCache = { source: null, payload: null, validUntil: Infinity };
 const bearerToken = req => ((req.headers.authorization || "").startsWith("Bearer ") ? req.headers.authorization.slice(7).trim() : "");
 
 // SECURITY: constant-time key verification. The previous auth paths used
@@ -867,10 +883,20 @@ function cacheBreakdownOf(r, u) {
   return { uncachedInput, cacheRead, cacheWrite };
 }
 
-const costOf = (r, u) => {
+// costOf accepts an optional 3rd arg (the request-start timestamp) so the
+// time tier is evaluated as of REQUEST START, not response completion: a long
+// stream that crosses a peak boundary mid-flight bills at the regime the
+// upstream actually charged for when the request began. Callers that omit it
+// get Date.now() via applyTimeTier's default.
+const costOf = (r, u, atMs) => {
   if (!u || !r.cost) return null;
   const { uncachedInput, cacheRead, cacheWrite } = cacheBreakdownOf(r, u);
-  const cost = tieredCost(r.cost, uncachedInput + cacheRead + cacheWrite);
+  // TIME tier first (pricing-schedule.js), then CONTEXT bands on top: a
+  // context_over_Nk band that specifies a rate wins for that bucket, anything
+  // it omits inherits the time-applied base. Routes with no pricing_schedule
+  // get the original cost object back untouched (reference-equal).
+  const timeApplied = applyTimeTier(r.cost, scheduleOfRoute(r), atMs).cost;
+  const cost = tieredCost(timeApplied, uncachedInput + cacheRead + cacheWrite);
   const fallbackMultipliers = cacheRateMultipliersFor(r.id);
   const cacheReadRate = cost.cache_read ?? (fallbackMultipliers ? (cost.input || 0) * fallbackMultipliers.cacheRead : (cost.input || 0));
   const cacheWriteRate = cost.cache_write ?? (fallbackMultipliers ? (cost.input || 0) * fallbackMultipliers.cacheWrite : (cost.input || 0));
@@ -900,6 +926,12 @@ const log = x => process.env.REQUEST_LOG !== "false" && console.log(JSON.stringi
 // tightened from 500 to 200 chars. Server-side logs keep the fuller detail
 // via upstream_failure lines, and request credentials are never logged.
 const CLIENT_ERROR_SNIPPET_MAX = 200;
+// Exported for unit tests (see marin-deepseek.test.js): the billing
+// resolvers are otherwise reachable only through a live proxy + DB round
+// trip. Exporting pure functions does not change any runtime behavior --
+// costOf/resolvedCostFor/tieredCost keep their exact existing call sites.
+export { costOf, tieredCost, resolvedCostFor };
+
 export function redactUpstreamDetail(text) {
   return String(text)
     .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{8,}/g, "[redacted]")
@@ -1286,7 +1318,11 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     }
 
     const latencyMs = Date.now() - started;
-    const estimatedCost = costOf(r, usage);
+    // Bill at the pricing regime in force when the request STARTED (see
+    // costOf's 3rd arg), and stamp the matched time-tier name on the log line
+    // so a peak/off-peak dispute can be settled from logs alone.
+    const estimatedCost = costOf(r, usage, started);
+    const pricingTier = r.cost ? applyTimeTier(r.cost, scheduleOfRoute(r), started).tierName : null;
     // Feed metrics the SAME normalized (protocol-corrected) token
     // breakdown costOf() just billed against, not the raw usageOf()
     // output -- otherwise metrics-store's cacheHitRate would need to
@@ -1298,7 +1334,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
 
     defer(recordBreakerSuccess(breakerId, model));
     recordRequest(provider, model, response.status, latencyMs, ttft, normalizedUsage, estimatedCost, isFallback);
-    log({ requestId: id, model, protocol: p, provider, status: response.status, latencyMs, ttftMs: ttft, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, isFallback });
+    log({ requestId: id, model, protocol: p, provider, status: response.status, latencyMs, ttftMs: ttft, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, pricingTier, isFallback });
   } catch (e) {
     // The 5xx/429 branch records the failure before throwing so it can retain
     // the real upstream status. Only network-level failures reach this catch
@@ -1662,14 +1698,23 @@ app.get("/metrics", metricsAuth, async (req, res) => {
 // the correct ~$0.75 with the discount applied. Baking the resolved rate
 // in here fixes both call sites (display + real debit) with one change,
 // without touching either of the app's cost-estimation functions.
-function resolvedCostFor(r) {
+function resolvedCostFor(r, atMs) {
   if (!r.cost) return r.cost;
+  // TIME tier first, exactly as costOf() bills: the exposed /v1/models price
+  // must be the price in force NOW, not the static base, or the app-side
+  // estimator above re-introduces the 2026-08-19 class of bug for every
+  // scheduled route (display AND real debit would use peak rates off-peak).
+  const timeApplied = applyTimeTier(r.cost, scheduleOfRoute(r), atMs).cost;
   const fallback = cacheRateMultipliersFor(r.id);
-  if (!fallback) return r.cost;
+  if (!fallback) {
+    // No cache fallback to bake in -- but still expose the time-applied
+    // rates (and the schedule itself, below) rather than the static base.
+    return timeApplied === r.cost ? r.cost : timeApplied;
+  }
   const resolved = {
-    ...r.cost,
-    cache_read: r.cost.cache_read ?? (r.cost.input || 0) * fallback.cacheRead,
-    cache_write: r.cost.cache_write ?? (r.cost.input || 0) * fallback.cacheWrite,
+    ...timeApplied,
+    cache_read: timeApplied.cache_read ?? (timeApplied.input || 0) * fallback.cacheRead,
+    cache_write: timeApplied.cache_write ?? (timeApplied.input || 0) * fallback.cacheWrite,
   };
   // Also resolve cache_read/cache_write inside every context_over_Nk tier
   // object, using THAT TIER's own (possibly higher) input rate -- not the
@@ -1686,7 +1731,7 @@ function resolvedCostFor(r) {
     if (!CONTEXT_TIER_KEY_RE.test(key)) continue;
     const tier = resolved[key];
     if (!tier || (typeof tier.input !== "number" && typeof tier.output !== "number")) continue;
-    const tierInput = typeof tier.input === "number" ? tier.input : r.cost.input || 0;
+    const tierInput = typeof tier.input === "number" ? tier.input : timeApplied.input || 0;
     resolved[key] = {
       ...tier,
       cache_read: tier.cache_read ?? (tierInput * fallback.cacheRead),
@@ -1698,14 +1743,35 @@ function resolvedCostFor(r) {
 
 app.get("/v1/models", modelsAuth, (_req, res) => {
   const allRoutes = routes();
-  if (modelsPayloadCache.source === allRoutes && modelsPayloadCache.payload) {
+  const now = Date.now();
+  if (modelsPayloadCache.source === allRoutes && modelsPayloadCache.payload && now < modelsPayloadCache.validUntil) {
     return res.json(modelsPayloadCache.payload);
   }
+  // Earliest upcoming tier boundary across scheduled routes bounds this
+  // payload's lifetime (60s cap; see the cache declaration above). Routes
+  // without a schedule contribute nothing and keep identity-cache behavior.
+  let validUntil = Infinity;
+  for (const route of allRoutes) {
+    const schedule = scheduleOfRoute(route);
+    if (!schedule) continue;
+    const boundary = nextPricingBoundaryMs(schedule, now);
+    if (boundary !== null) validUntil = Math.min(validUntil, boundary);
+    else validUntil = Math.min(validUntil, now + 60_000);
+  }
+  if (validUntil !== Infinity) validUntil = Math.min(validUntil, now + 60_000);
   const grouped = new Map();
   for (const route of allRoutes.filter((route) => route.enabled !== false)) {
     let entry = grouped.get(route.id);
     if (!entry) {
-      entry = { id: route.id, object: "model", name: route.name || route.id, owned_by: route.provider || "gateway", protocols: [], context_window: route.context_window, cost: resolvedCostFor(route), _routesByProtocol: new Map(), _allRoutes: [] };
+      const schedule = scheduleOfRoute(route);
+      entry = { id: route.id, object: "model", name: route.name || route.id, owned_by: route.provider || "gateway", protocols: [], context_window: route.context_window, cost: resolvedCostFor(route, now), _routesByProtocol: new Map(), _allRoutes: [] };
+      // Expose the active regime + full schedule so consumers can display
+      // "off-peak now, peak at 01:00 UTC" and price upcoming turns correctly
+      // from one payload. pricing_tier is null (base) when no tier matches.
+      if (schedule && route.cost) {
+        entry.pricing_tier = applyTimeTier(route.cost, schedule, now).tierName;
+        entry.pricing_schedule = schedule;
+      }
       grouped.set(route.id, entry);
     }
     if (!entry.protocols.includes(route.protocol)) entry.protocols.push(route.protocol);
@@ -1720,7 +1786,7 @@ app.get("/v1/models", modelsAuth, (_req, res) => {
     return { ...publicEntry, reasoning: aggregateReasoningMetadata(_allRoutes), reasoning_by_protocol };
   });
   const payload = { object: "list", data };
-  modelsPayloadCache = { source: allRoutes, payload };
+  modelsPayloadCache = { source: allRoutes, payload, validUntil };
   res.json(payload);
 });
 
@@ -1852,6 +1918,7 @@ validateStartupConfig({
     ["EXTRA_MODEL_ROUTES_JSON_10", parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")],
     ["EXTRA_MODEL_ROUTES_JSON_11", parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")],
     ["EXTRA_MODEL_ROUTES_JSON_12", parseRouteList("EXTRA_MODEL_ROUTES_JSON_12")],
+    ["EXTRA_MODEL_ROUTES_JSON_13", parseRouteList("EXTRA_MODEL_ROUTES_JSON_13")],
   ],
   discoverySources: parseJson("MODEL_DISCOVERY_JSON", []),
 });

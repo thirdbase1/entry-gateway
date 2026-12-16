@@ -1,0 +1,33 @@
+[
+  {
+    "id": "deepseek-v4.1-flash-1214",
+    "name": "DeepSeek V4.1 Flash 1214",
+    "provider": "marin",
+    "protocol": "openai-chat",
+    "upstreamBaseURL": "https://fabric.marin.io/v1",
+    "upstreamModel": "deepseek-v4.1-flash-1214",
+    "upstreamApiKeyEnv": "MARIN_API_KEY",
+    "priority": 100,
+    "timeoutMs": 300000,
+    "context_window": 1048576,
+    "cost": {
+      "input": 0.15,
+      "output": 0.6,
+      "cache_read": 0.003
+    },
+    "pricing_schedule": {
+      "timezone": "UTC",
+      "tiers": [
+        {
+          "name": "peak",
+          "days": [1, 2, 3, 4, 5],
+          "windows": [
+            { "start": "01:00", "end": "04:00" },
+            { "start": "06:00", "end": "10:00" }
+          ],
+          "multiplier": 2
+        }
+      ]
+    }
+  }
+]
