@@ -374,11 +374,11 @@ EXTRA_MODEL_ROUTES_JSON_9=[{"id":"subq-savant-1.4","name":"SubQ Savant 1.4","pro
 
 ## Fireworks Nexus Auto (`auto`)
 
-Fireworks routes use the dedicated additive slot `EXTRA_MODEL_ROUTES_JSON_11` so existing provider route variables are preserved. The same file is committed at [providers/fireworks-nexus.json](providers/fireworks-nexus.json) as the copy-paste source of truth; set it (compacted to one line) server-side in the deployment environment:
+Fireworks routes use the dedicated additive slot `EXTRA_MODEL_ROUTES_JSON_12` so existing provider route variables are preserved. The same file is committed at [providers/fireworks-nexus.json](providers/fireworks-nexus.json) as the copy-paste source of truth; set it (compacted to one line) server-side in the deployment environment:
 
 ~~~text
 FIREWORKS_API_KEY=<server-side-secret>
-EXTRA_MODEL_ROUTES_JSON_11=[{"id":"auto","name":"Fireworks Nexus Auto","provider":"fireworks","protocol":"openai-chat","upstreamBaseURL":"https://api.fireworks.ai/inference/v1","upstreamModel":"auto","upstreamApiKeyEnv":"FIREWORKS_API_KEY","priority":100,"timeoutMs":300000,"context_window":1048576,"cost":{"input":0.1,"output":0.2,"cache_read":0.003}}]
+EXTRA_MODEL_ROUTES_JSON_12=[{"id":"auto","name":"Fireworks Nexus Auto","provider":"fireworks","protocol":"openai-chat","upstreamBaseURL":"https://api.fireworks.ai/inference/v1","upstreamModel":"auto","upstreamApiKeyEnv":"FIREWORKS_API_KEY","priority":100,"timeoutMs":300000,"context_window":1048576,"cost":{"input":0.1,"output":0.2,"cache_read":0.003}}]
 ~~~
 
 Details that matter:
