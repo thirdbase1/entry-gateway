@@ -10,11 +10,12 @@
 //   - https://docs.marin.io/api/behavior.md (reasoning_effort: "none" turns
 //     reasoning off on models that allow it; chat_template_kwargs
 //     {enable_thinking:false} is the other off switch)
-// Pricing follows the OPERATOR's explicit instruction: official DeepSeek
-// V4.1 Flash peak/off-peak rates (peak $0.30/$1.20/$0.006, off-peak
-// $0.15/$0.60/$0.003 per 1M). The route JSON keeps the SAME SHAPE as the old
-// provider JSON (no schedule field); the engine recognises this model and
-// applies the official schedule (pricing-schedule.js).
+// Pricing is fully ENV-DRIVEN: the route JSON itself carries the schedule
+// (pricing_schedule with explicit absolute off-peak rates) over the peak
+// `cost` base. The engine does NOT special-case model names -- any route
+// without pricing_schedule bills flat at its `cost`; only the route that
+// includes the schedule gets peak/off-peak switching. That is what lets
+// e.g. deepseek-v4.1-flash-1017 stay flat while 1214 switches.
 //
 // Same discipline as the rest of this repo: node:test + node:http only, no
 // new dependencies.
@@ -42,7 +43,7 @@ const USAGE = { input: 3_000_000, cache_read: 2_000_000, cache_write: 0, output:
 const EXPECTED_PEAK = 0.912;
 const EXPECTED_OFF_PEAK = 0.456;
 
-test("marin registration: chat-only, old JSON shape, official DeepSeek peak base, no schedule field, no literal secret", () => {
+test("marin registration: chat-only, peak base cost, explicit env schedule, no literal secret", () => {
   assert.equal(routes.length, 1);
   assert.equal(route.protocol, "openai-chat");
   assert.equal(route.id, "deepseek-v4.1-flash-1214");
@@ -53,10 +54,47 @@ test("marin registration: chat-only, old JSON shape, official DeepSeek peak base
   assert.equal(route.context_window, 1048576);
   // Official DeepSeek V4.1 Flash PEAK rates (base = safest regime).
   assert.deepEqual(route.cost, { input: 0.3, output: 1.2, cache_read: 0.006 });
-  // Same JSON shape as the old provider routes: no schedule field on the route.
-  assert.equal(route.pricing_schedule, undefined);
+  // The schedule lives in ENV JSON (route.pricing_schedule), explicit
+  // absolute off-peak rates -- not model-name detection.
+  assert.ok(route.pricing_schedule, "route must carry its schedule in env JSON");
+  assert.equal(route.pricing_schedule.timezone, "UTC");
+  assert.deepEqual(route.pricing_schedule.tiers.map((t) => t.name), ["off-peak-holiday", "off-peak", "off-peak-weekend"]);
+  for (const tier of route.pricing_schedule.tiers) {
+    assert.deepEqual(tier.rates, { input: 0.15, output: 0.6, cache_read: 0.003 });
+    assert.equal(tier.multiplier, undefined);
+  }
   assert.ok(!/fw_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{10,}/.test(raw), "route JSON must reference the key by env-var name only");
   assert.deepEqual(validateRoute(route, 0), []);
+});
+
+test("env-driven switching: only routes that include pricing_schedule switch; siblings stay flat", async () => {
+  const { costOf } = await import("./server.js");
+  const flat1017 = {
+    id: "deepseek-v4.1-flash-1017",
+    protocol: "openai-chat",
+    provider: "marin",
+    upstreamModel: "deepseek-v4.1-flash-1017",
+    cost: { input: 0.3, output: 1.2, cache_read: 0.006 },
+  };
+  const U = { input: 1_000_000, cache_read: 0, cache_write: 0, output: 1_000_000 };
+  // 1017 has no pricing_schedule => flat at cost in every time window
+  for (const iso of ["2026-12-14T02:00:00Z", "2026-12-14T12:00:00Z", "2026-12-19T02:00:00Z"]) {
+    assert.ok(Math.abs(costOf(flat1017, U, at(iso)) - (0.3 + 1.2)) < 1e-9);
+  }
+  // 1214 from the route file DOES switch
+  const peak = costOf(route, U, at("2026-12-14T02:00:00Z"));
+  const off = costOf(route, U, at("2026-12-14T12:00:00Z"));
+  assert.ok(Math.abs(peak - 1.5) < 1e-9, `peak 0.3+1.2 expected 1.5 got ${peak}`);
+  assert.ok(Math.abs(off - 0.75) < 1e-9, `off-peak 0.15+0.6 expected 0.75 got ${off}`);
+});
+
+test("a route removed of its pricing_schedule goes flat without code change", async () => {
+  const { costOf } = await import("./server.js");
+  const { pricing_schedule: _drop, ...noScheduleRoute } = route;
+  const U = { input: 1_000_000, cache_read: 0, cache_write: 0, output: 1_000_000 };
+  for (const iso of ["2026-12-14T02:00:00Z", "2026-12-14T12:00:00Z"]) {
+    assert.ok(Math.abs(costOf(noScheduleRoute, U, at(iso)) - 1.5) < 1e-9);
+  }
 });
 
 test("marin reasoning: optional, openai_effort mapping, documented controls", () => {
@@ -157,7 +195,7 @@ test("HTTP: /v1/models keeps the old payload shape (cost follows regime) + reaso
   assert.ok(liveInput === 0.3 || liveInput === 0.15, `unexpected live input price ${liveInput}`);
   if (liveInput === 0.15) assert.deepEqual({ o: entry.cost.output, c: entry.cost.cache_read }, { o: 0.6, c: 0.003 });
   if (liveInput === 0.3) assert.deepEqual({ o: entry.cost.output, c: entry.cost.cache_read }, { o: 1.2, c: 0.006 });
-  // Old payload shape preserved: no extra pricing_* keys added.
+  // Payload shape: no extra pricing_* keys added to /v1/models.
   assert.equal(entry.pricing_tier, undefined);
   assert.equal(entry.pricing_schedule, undefined);
   assert.equal(entry.reasoning?.supported, true);

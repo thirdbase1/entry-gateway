@@ -262,6 +262,11 @@ const keys = ttlCache(() => new Set((process.env.GATEWAY_API_KEYS || "").split("
 // pinning a specific open model (e.g. glm-latest) returns 403 -- so the
 // public id and upstreamModel are both `auto`. Keep FIREWORKS_API_KEY
 // server-side; never place the secret in route JSON.
+// EXTRA_MODEL_ROUTES_JSON_13..22: ten more additive slots, reserved for
+// future providers so a new provider can be registered without touching
+// this code. Each accepts either an array of route objects or a single
+// route object (same shape as MODEL_ROUTES_JSON). Keep provider API keys
+// server-side; never place secrets in route JSON.
 // Keep provider API keys server-side; never place secrets in route JSON.
 
 // ─── Public model ids: ":free" suffix stripping ──────────────────────────────
@@ -300,6 +305,16 @@ const configured = ttlCache(() => [
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_12")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_13")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_14")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_15")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_16")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_17")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_18")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_19")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_20")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_21")),
+  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_22")),
 ].filter(r => r?.id && r?.upstreamBaseURL).map(r => ({ protocol: "openai-chat", priority: 100, enabled: true, ...r })).map(normalizeRouteFreeId));
 const routes = ttlCache(() => {
   const m = new Map();
@@ -1907,6 +1922,16 @@ validateStartupConfig({
     ["EXTRA_MODEL_ROUTES_JSON_10", parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")],
     ["EXTRA_MODEL_ROUTES_JSON_11", parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")],
     ["EXTRA_MODEL_ROUTES_JSON_12", parseRouteList("EXTRA_MODEL_ROUTES_JSON_12")],
+    ["EXTRA_MODEL_ROUTES_JSON_13", parseRouteList("EXTRA_MODEL_ROUTES_JSON_13")],
+    ["EXTRA_MODEL_ROUTES_JSON_14", parseRouteList("EXTRA_MODEL_ROUTES_JSON_14")],
+    ["EXTRA_MODEL_ROUTES_JSON_15", parseRouteList("EXTRA_MODEL_ROUTES_JSON_15")],
+    ["EXTRA_MODEL_ROUTES_JSON_16", parseRouteList("EXTRA_MODEL_ROUTES_JSON_16")],
+    ["EXTRA_MODEL_ROUTES_JSON_17", parseRouteList("EXTRA_MODEL_ROUTES_JSON_17")],
+    ["EXTRA_MODEL_ROUTES_JSON_18", parseRouteList("EXTRA_MODEL_ROUTES_JSON_18")],
+    ["EXTRA_MODEL_ROUTES_JSON_19", parseRouteList("EXTRA_MODEL_ROUTES_JSON_19")],
+    ["EXTRA_MODEL_ROUTES_JSON_20", parseRouteList("EXTRA_MODEL_ROUTES_JSON_20")],
+    ["EXTRA_MODEL_ROUTES_JSON_21", parseRouteList("EXTRA_MODEL_ROUTES_JSON_21")],
+    ["EXTRA_MODEL_ROUTES_JSON_22", parseRouteList("EXTRA_MODEL_ROUTES_JSON_22")],
   ],
   discoverySources: parseJson("MODEL_DISCOVERY_JSON", []),
 });
