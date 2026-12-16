@@ -2,7 +2,7 @@
   {
     "id": "deepseek-v4.1-flash-1214",
     "name": "DeepSeek V4.1 Flash 1214",
-    "provider": "marin",
+    "provider": "deepseek",
     "protocol": "openai-chat",
     "upstreamBaseURL": "https://fabric.marin.io/v1",
     "upstreamModel": "deepseek-v4.1-flash-1214",
