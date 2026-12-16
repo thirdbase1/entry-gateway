@@ -253,16 +253,14 @@ const keys = ttlCache(() => new Set((process.env.GATEWAY_API_KEYS || "").split("
 // EXTRA_MODEL_ROUTES_JSON_8: dedicated additive slot for DPHN routes.
 // EXTRA_MODEL_ROUTES_JSON_9: dedicated additive slot for SubQ and OpenRouter routes.
 // EXTRA_MODEL_ROUTES_JSON_10: dedicated additive slot for the next model addition.
-// EXTRA_MODEL_ROUTES_JSON_11: dedicated additive slot for the next model addition.
+// EXTRA_MODEL_ROUTES_JSON_11: dedicated additive slot for Marin (Fabric)
+// routes, starting with DeepSeek V4.1 Flash 1214. Keep MARIN_API_KEY
+// server-side; never place the secret in route JSON.
 // EXTRA_MODEL_ROUTES_JSON_12: dedicated additive slot for Fireworks Nexus
 // routes (chat-responses only: the `auto` router via openai-chat). Nexus
 // Pro/Team only accept the `auto` router ID for Fireworks-hosted models --
 // pinning a specific open model (e.g. glm-latest) returns 403 -- so the
 // public id and upstreamModel are both `auto`. Keep FIREWORKS_API_KEY
-// server-side; never place the secret in route JSON.
-// EXTRA_MODEL_ROUTES_JSON_13: dedicated additive slot for Marin (Fabric)
-// routes, starting with DeepSeek V4.1 Flash 1214 -- the first route to use
-// time-tiered `pricing_schedule` (peak/off-peak). Keep MARIN_API_KEY
 // server-side; never place the secret in route JSON.
 // Keep provider API keys server-side; never place secrets in route JSON.
 
@@ -302,7 +300,6 @@ const configured = ttlCache(() => [
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_12")),
-  ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_13")),
 ].filter(r => r?.id && r?.upstreamBaseURL).map(r => ({ protocol: "openai-chat", priority: 100, enabled: true, ...r })).map(normalizeRouteFreeId));
 const routes = ttlCache(() => {
   const m = new Map();
@@ -1918,7 +1915,6 @@ validateStartupConfig({
     ["EXTRA_MODEL_ROUTES_JSON_10", parseRouteList("EXTRA_MODEL_ROUTES_JSON_10")],
     ["EXTRA_MODEL_ROUTES_JSON_11", parseRouteList("EXTRA_MODEL_ROUTES_JSON_11")],
     ["EXTRA_MODEL_ROUTES_JSON_12", parseRouteList("EXTRA_MODEL_ROUTES_JSON_12")],
-    ["EXTRA_MODEL_ROUTES_JSON_13", parseRouteList("EXTRA_MODEL_ROUTES_JSON_13")],
   ],
   discoverySources: parseJson("MODEL_DISCOVERY_JSON", []),
 });

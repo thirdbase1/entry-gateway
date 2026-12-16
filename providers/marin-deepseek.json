@@ -11,23 +11,15 @@
     "timeoutMs": 300000,
     "context_window": 1048576,
     "cost": {
-      "input": 0.15,
-      "output": 0.6,
-      "cache_read": 0.003
+      "input": 0.0182,
+      "output": 0.0714,
+      "cache_read": 0.0018
     },
-    "pricing_schedule": {
-      "timezone": "UTC",
-      "tiers": [
-        {
-          "name": "peak",
-          "days": [1, 2, 3, 4, 5],
-          "windows": [
-            { "start": "01:00", "end": "04:00" },
-            { "start": "06:00", "end": "10:00" }
-          ],
-          "multiplier": 2
-        }
-      ]
+    "reasoning": {
+      "supported": true,
+      "efforts": ["none", "low", "high", "max"],
+      "default_effort": "high",
+      "mapping": { "type": "openai_effort" }
     }
   }
 ]

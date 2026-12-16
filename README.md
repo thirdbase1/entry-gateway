@@ -390,40 +390,18 @@ Details that matter:
 - `timeoutMs: 300000` matches the SubQ route: a harder `auto` turn can land on a reasoning model, so the 120s default is too tight. On Vercel, `maxDuration` still caps the function regardless of this value.
 
 
-## Marin / DeepSeek V4.1 Flash 1214 (peak/off-peak)
+## Marin / DeepSeek V4.1 Flash 1214
 
-Marin routes use the dedicated additive slot `EXTRA_MODEL_ROUTES_JSON_13` so existing provider route variables are preserved. The same file is committed at [providers/marin-deepseek.json](providers/marin-deepseek.json) as the copy-paste source of truth; set it (compacted to one line) server-side in the deployment environment:
+Marin routes use the existing additive slot `EXTRA_MODEL_ROUTES_JSON_11`. The same file is committed at [providers/marin-deepseek.json](providers/marin-deepseek.json) as the copy-paste source of truth; set it (compacted to one line) server-side in the deployment environment:
 
 ~~~text
 MARIN_API_KEY=<server-side-secret>
-EXTRA_MODEL_ROUTES_JSON_13=[{"id":"deepseek-v4.1-flash-1214","name":"DeepSeek V4.1 Flash 1214","provider":"marin","protocol":"openai-chat","upstreamBaseURL":"https://fabric.marin.io/v1","upstreamModel":"deepseek-v4.1-flash-1214","upstreamApiKeyEnv":"MARIN_API_KEY","priority":100,"timeoutMs":300000,"context_window":1048576,"cost":{"input":0.15,"output":0.6,"cache_read":0.003},"pricing_schedule":{"timezone":"UTC","tiers":[{"name":"peak","days":[1,2,3,4,5],"windows":[{"start":"01:00","end":"04:00"},{"start":"06:00","end":"10:00"}],"multiplier":2}]}}]
+EXTRA_MODEL_ROUTES_JSON_11=[{"id":"deepseek-v4.1-flash-1214","name":"DeepSeek V4.1 Flash 1214","provider":"marin","protocol":"openai-chat","upstreamBaseURL":"https://fabric.marin.io/v1","upstreamModel":"deepseek-v4.1-flash-1214","upstreamApiKeyEnv":"MARIN_API_KEY","priority":100,"timeoutMs":300000,"context_window":1048576,"cost":{"input":0.0182,"output":0.0714,"cache_read":0.0018},"reasoning":{"supported":true,"efforts":["none","low","high","max"],"default_effort":"high","mapping":{"type":"openai_effort"}}}]
 ~~~
 
-### Dynamic peak/off-peak pricing (`pricing_schedule`)
+Facts verified against Marin's own docs on 2026-12-16:
 
-DeepSeek prices this model class off-peak at exactly 50% of peak (DeepSeek list, USD per 1M tokens: input cache-miss $0.15 off-peak / $0.30 peak, output $0.60 / $1.20, cache-read $0.003 / $0.006; peak = 01:00-04:00 and 06:00-10:00 UTC Monday-Friday, i.e. 09:00-12:00 and 14:00-18:00 Asia/Shanghai; weekends and Chinese public holidays are off-peak all day). The route above encodes base = OFF-PEAK rates plus a single `peak` tier with `multiplier: 2` on those windows, so:
-
-- **Billing (`costOf`)** applies the time tier first, then any `context_over_Nk` bands on top: a context band that specifies a rate wins for that bucket, omitted buckets inherit the time-applied base. The tier is evaluated as of REQUEST START, so a long stream crossing a boundary bills at the regime in force when it began. The matched tier name is stamped on the request log line as `pricingTier`.
-- **`/v1/models`** exposes the price in force NOW (the Entry app-side estimator debits from this payload, so it must follow the regime, not the static base), plus `pricing_tier` (active name or null) and the full `pricing_schedule` so consumers can render "off-peak now" and price upcoming turns. The payload cache expires at the next tier boundary (capped at 60s; the usual 5s config-cache cycle picks changes up within seconds).
-
-Schedule shape (route-level `pricing_schedule`; `cost.pricing_schedule` is also honored, route-level wins):
-
-~~~json
-{
-  "timezone": "UTC",
-  "tiers": [
-    {
-      "name": "peak",
-      "days": [1, 2, 3, 4, 5],
-      "windows": [{ "start": "01:00", "end": "04:00" }, { "start": "06:00", "end": "10:00" }],
-      "exclude_dates": ["2026-10-01"],
-      "multiplier": 2
-    }
-  ]
-}
-~~~
-
-- `timezone`: `"UTC"` (default) or any IANA name (DST-correct via `Intl`); `days`: 0=Sunday..6=Saturday in that timezone (omit = every day); `windows`: `HH:MM` start-inclusive/end-exclusive, `end < start` crosses midnight; first matching tier wins, no match = base rates; `exclude_dates`: `YYYY-MM-DD` dates in the schedule timezone that suspend the tier (use for Chinese public holidays: the gateway does not ship a holiday calendar).
-- Each tier sets exactly one of `multiplier` (scales base + context-band specified rates, cache buckets included) or `rates` (absolute per-1M overrides). Malformed schedules are reported by startup validation and fail soft to base rates at runtime: billing never breaks because of a typo.
-
-Caveats: the rates in `providers/marin-deepseek.json` are DeepSeek list rates for this model class. Confirm Marin's own resale pricing against your Marin invoice and adjust only the `cost` block if it differs (the schedule/engine are rate-agnostic). The gateway estimate follows the regime by the gateway's clock (UTC); if Marin settles by request-start time in another zone, set `timezone` accordingly.
+- **Pricing is flat, no peak/off-peak.** https://docs.marin.io/api/pricing.md lists `deepseek-v4.1-flash-1214` at $0.0182 input / $0.0018 cache read / $0.0714 output per 1M tokens (since 2026-12-15), billed per UTC day. The route therefore carries NO `pricing_schedule`: `cost` is exactly Marin's published flat rates. (DeepSeek's own list rates and peak/off-peak schedule do not apply to Marin's resale.)
+- **Context:** 1,048,576 tokens (https://docs.marin.io/api/models.md). Input: text + image. Tools: yes. Structured output: yes.
+- **Reasoning:** optional and can be turned off. Marin documents `reasoning_effort` on Chat Completions ("`none` turns reasoning off on models that allow it") and `chat_template_kwargs: {"enable_thinking": false}` as the other off switch; DeepSeek's V4.1 Flash model API documents effort values `low` / `high` / `max`. The route advertises `reasoning: { supported: true, efforts: ["none", "low", "high", "max"], default_effort: "high", mapping: { type: "openai_effort" } }`, so Entry's canonical `reasoning_effort` is passed through on this route and unsupported values are stripped. Reasoning tokens are output tokens and count toward `max_tokens` — keep a generous budget.
+- **Auth:** `Authorization: Bearer $MARIN_API_KEY` or `x-api-key`. Base URL for OpenAI-compatible calls: `https://fabric.marin.io/v1`.
