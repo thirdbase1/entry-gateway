@@ -1818,6 +1818,37 @@ app.get("/v1/debug/routes", metricsAuth, (_req, res) => {
   });
 });
 
+// ─── TEMPORARY migration helper: environment export ──────────────────────────
+// One-shot export of the container's env vars for a host migration. Rimbra's
+// management APIs never return secret values (by design), so the running
+// container is the only place plaintext values exist; an operator who sets
+// ENV_EXPORT_TOKEN can read them here, migrate, then DELETE this route and
+// the token env var in the same session.
+//
+// Safety: when ENV_EXPORT_TOKEN is unset the route answers exactly like the
+// catch-all 404 (indistinguishable from an unknown path). The token is
+// compared via SHA-256 + timingSafeEqual (same scheme as GATEWAY_API_KEYS);
+// the response is no-store and the token itself is stripped from the payload.
+const envExportHashes = ttlCache(() =>
+  hashSet((process.env.ENV_EXPORT_TOKEN || "").split(",").map(x => x.trim()).filter(Boolean))
+);
+app.get("/internal/env-export", (req, res) => {
+  const hashes = envExportHashes();
+  if (!hashes.size) {
+    return res.status(404).json({ error: { type: "NotFoundError", message: "Unknown API route." } });
+  }
+  const supplied = String(req.headers["x-env-export-token"] || "").trim() || bearerToken(req);
+  if (!supplied || !inHashSet(hashes, supplied)) {
+    console.error(JSON.stringify({ type: "env_export_denied", at: new Date().toISOString() }));
+    return res.status(404).json({ error: { type: "NotFoundError", message: "Unknown API route." } });
+  }
+  const env = { ...process.env };
+  delete env.ENV_EXPORT_TOKEN;
+  res.setHeader("Cache-Control", "no-store");
+  console.error(JSON.stringify({ type: "env_export", at: new Date().toISOString(), keys: Object.keys(env).length }));
+  res.json({ exportedAt: new Date().toISOString(), count: Object.keys(env).length, env });
+});
+
 // ─── Dashboard + landing paths ────────────────────────────────────────────────
 // The gateway is an API surface only. The dashboard and public landing page
 // live in a separate application, so these paths must never redirect visitors
