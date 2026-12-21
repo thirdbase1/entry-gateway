@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "entry-gateway",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-07",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "vars": {
+    "RUNTIME": "cloudflare"
+  },
+  "observability": {
+    "enabled": true
+  },
+  "alias": {
+    "iconv-lite": "./shims/iconv-lite.js"
+  }
+}

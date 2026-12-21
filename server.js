@@ -25,6 +25,12 @@ import { validateStartupConfig } from "./config-validation.js";
 import { applyTimeTier, nextPricingBoundaryMs, scheduleOfRoute, tierNameOf } from "./pricing-schedule.js";
 import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js";
 
+// Cloudflare Workers detection: on Workers the Node http server is provided
+// by cloudflare:node's httpServerHandler (see worker.js), process.env is
+// populated from Worker secrets/vars, and long-lived process features
+// (undici Agent pool, app.listen, setInterval) do not apply.
+const IS_WORKERS = process.env.RUNTIME === "cloudflare" || (typeof navigator !== "undefined" && /Cloudflare-Workers/i.test(navigator.userAgent || ""));
+
 // ─── Upstream connection pooling (load) ──────────────────────────────────────
 // Node's global fetch defaults to a small per-origin pool (~10 connections).
 // Behind a long-lived Rimbra process serving many concurrent SSE streams to
@@ -39,6 +45,7 @@ import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js
 //   UPSTREAM_POOL_KEEPALIVE_MS (default 4000)
 //   UPSTREAM_POOL_DISABLE=1
 export const UPSTREAM_POOL = await (async () => {
+  if (IS_WORKERS) return { installed: false, reason: "cloudflare-workers" };
   if (process.env.UPSTREAM_POOL_DISABLE === "1") return { installed: false, reason: "disabled" };
   const connections = Math.max(1, Number(process.env.UPSTREAM_POOL_CONNECTIONS || 128));
   const keepAliveTimeout = Math.max(0, Number(process.env.UPSTREAM_POOL_KEEPALIVE_MS || 4000));
@@ -84,11 +91,55 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "25mb" }));
-// Accept direct natural-language prompts as well as JSON. JSON clients keep
-// the existing OpenAI/Anthropic/Gemini shapes; text/plain is normalized in
-// handle() after the protocol and requested model are known.
-app.use(express.text({ type: ["text/plain", "text/*"], limit: "25mb" }));
+// On Cloudflare Workers, Express 4's body-parser pulls in iconv-lite, whose
+// require("./streams") breaks inside workerd at module load. Use a tiny
+// dependency-free parser there with the same contract (JSON object/array,
+// text/* as string, 25mb cap, 400 on malformed JSON). Node keeps express.json.
+const WORKERS_BODY_LIMIT = 25 * 1024 * 1024;
+function workersBodyParser() {
+  return (req, res, next) => {
+    if (req.method === "GET" || req.method === "HEAD") return next();
+    const ct = String(req.headers["content-type"] || "").toLowerCase();
+    const isJson = ct.includes("json") || ct === "";
+    const isText = ct.startsWith("text/");
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    const fail = (err) => { if (done) return; done = true; err.status = err.status || 400; next(err); };
+    req.on("data", (c) => {
+      if (done) return;
+      const buf = typeof c === "string" ? Buffer.from(c) : c;
+      size += buf.length;
+      if (size > WORKERS_BODY_LIMIT) { const e = new Error("too large"); e.type = "entity.too.large"; return fail(e); }
+      chunks.push(buf);
+    });
+    req.on("error", (e) => fail(e));
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      const text = Buffer.concat(chunks).toString("utf8");
+      if (isText && !isJson) { req.body = text; return next(); }
+      if (!text) { req.body = {}; return next(); }
+      try {
+        req.body = JSON.parse(text);
+      } catch (e) {
+        e.type = "entity.parse.failed";
+        e.status = 400;
+        return next(e);
+      }
+      return next();
+    });
+  };
+}
+if (IS_WORKERS) {
+  app.use(workersBodyParser());
+} else {
+  app.use(express.json({ limit: "25mb" }));
+  // Accept direct natural-language prompts as well as JSON. JSON clients keep
+  // the existing OpenAI/Anthropic/Gemini shapes; text/plain is normalized in
+  // handle() after the protocol and requested model are known.
+  app.use(express.text({ type: ["text/plain", "text/*"], limit: "25mb" }));
+}
 
 // CORS: the settings/gateway dashboard on entry-agents.vercel.app calls
 // CORS: the inference API is called SERVER-to-server by Entry Agents (no
@@ -1818,37 +1869,6 @@ app.get("/v1/debug/routes", metricsAuth, (_req, res) => {
   });
 });
 
-// ─── TEMPORARY migration helper: environment export ──────────────────────────
-// One-shot export of the container's env vars for a host migration. Rimbra's
-// management APIs never return secret values (by design), so the running
-// container is the only place plaintext values exist; an operator who sets
-// ENV_EXPORT_TOKEN can read them here, migrate, then DELETE this route and
-// the token env var in the same session.
-//
-// Safety: when ENV_EXPORT_TOKEN is unset the route answers exactly like the
-// catch-all 404 (indistinguishable from an unknown path). The token is
-// compared via SHA-256 + timingSafeEqual (same scheme as GATEWAY_API_KEYS);
-// the response is no-store and the token itself is stripped from the payload.
-const envExportHashes = ttlCache(() =>
-  hashSet((process.env.ENV_EXPORT_TOKEN || "").split(",").map(x => x.trim()).filter(Boolean))
-);
-app.get("/internal/env-export", (req, res) => {
-  const hashes = envExportHashes();
-  if (!hashes.size) {
-    return res.status(404).json({ error: { type: "NotFoundError", message: "Unknown API route." } });
-  }
-  const supplied = String(req.headers["x-env-export-token"] || "").trim() || bearerToken(req);
-  if (!supplied || !inHashSet(hashes, supplied)) {
-    console.error(JSON.stringify({ type: "env_export_denied", at: new Date().toISOString() }));
-    return res.status(404).json({ error: { type: "NotFoundError", message: "Unknown API route." } });
-  }
-  const env = { ...process.env };
-  delete env.ENV_EXPORT_TOKEN;
-  res.setHeader("Cache-Control", "no-store");
-  console.error(JSON.stringify({ type: "env_export", at: new Date().toISOString(), keys: Object.keys(env).length }));
-  res.json({ exportedAt: new Date().toISOString(), count: Object.keys(env).length, env });
-});
-
 // ─── Dashboard + landing paths ────────────────────────────────────────────────
 // The gateway is an API surface only. The dashboard and public landing page
 // live in a separate application, so these paths must never redirect visitors
@@ -1929,8 +1949,10 @@ async function discover() {
   console.log(`Discovered ${fresh.length} model/protocol routes`);
 }
 
-await discover();
-setInterval(discover, Number(process.env.DISCOVERY_REFRESH_MS || 21600000)).unref();
+if (!IS_WORKERS) {
+  await discover();
+  setInterval(discover, Number(process.env.DISCOVERY_REFRESH_MS || 21600000)).unref();
+}
 
 // Validate the operator's route/discovery configuration once at startup.
 // Deliberately runs AFTER the first discover() so the report covers the full
@@ -1967,7 +1989,7 @@ validateStartupConfig({
   discoverySources: parseJson("MODEL_DISCOVERY_JSON", []),
 });
 
-if (!process.env.VERCEL) {
+if (!process.env.VERCEL && !IS_WORKERS) {
   const server = app.listen(PORT, () => console.log(`Entry Gateway listening on :${PORT}; models=${[...new Set(routes().map(r => r.id))].join(",") || "none"}`));
   // LONG STREAMS: Node's default requestTimeout (300s) kills legitimately
   // long streaming completions (max-reasoning turns can run longer). The

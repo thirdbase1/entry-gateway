@@ -409,3 +409,23 @@ EXTRA_MODEL_ROUTES_JSON_11=[{"id":"deepseek-v4.1-flash-1214","name":"DeepSeek V4
 ### Route env slots
 
 `MODEL_ROUTES_JSON`, `EXTRA_MODEL_ROUTES_JSON`, and `EXTRA_MODEL_ROUTES_JSON_2` .. `EXTRA_MODEL_ROUTES_JSON_22` are all additive and accept either an array of routes or a single route object. Slots 13..22 are now reserved/generic so a new provider can be registered with env only -- no server.js edit needed. (Fireworks Nexus is slot 12; Marin is slot 11.)
+
+## Cloudflare Workers deployment
+
+The gateway also runs as a Cloudflare Worker via `worker.js` + `wrangler.jsonc`.
+Cloudflare's `cloudflare:node` `httpServerHandler` runs the existing Express app
+in `server.js` inside the Worker, so every route, SSE stream and auth rule is
+unchanged.
+
+- `RUNTIME=cloudflare` (set in `wrangler.jsonc`) makes `server.js` skip the
+  Node-only pieces: the undici connection pool, top-level model discovery and
+  its `setInterval`, and `app.listen`/SIGTERM handling.
+- `shims/iconv-lite.js` replaces `iconv-lite` (aliased in `wrangler.jsonc`),
+  which otherwise fails to load inside workerd through express's body-parser.
+  On Workers a small dependency-free body parser (`workersBodyParser` in
+  `server.js`) replaces `express.json` / `express.text`.
+- Deploy: `npm run deploy:cloudflare` (Wrangler) or push to `main` with the
+  Worker connected to this repo. Secrets are Worker secrets (`wrangler secret
+  put NAME` / dashboard), the same names the gateway already reads from env
+  (`GATEWAY_API_KEYS`, `METRICS_BEARER_KEY`, the `EXTRA_MODEL_ROUTES_JSON_*`
+  slots, provider keys, ...).

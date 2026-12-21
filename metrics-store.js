@@ -712,7 +712,12 @@ export function scheduleWindowFlush() {
 // Safety net for events enqueued outside a request lifecycle (local dev,
 // tests, CLI usage): flush about once a second while anything is pending.
 // unref'd so it never keeps a process or serverless invocation alive.
-setInterval(() => { if (pendingBuckets.size || pendingDaily.size || pendingLeases.size || pendingLeaseDeletes.size) void flushPendingWrites(); }, Math.max(200, METRICS_FLUSH_MS)).unref?.();
+// Skipped on Cloudflare Workers: timers are disallowed in global scope there
+// (requests already flush via waitUntil/defer).
+const ON_WORKERS = process.env.RUNTIME === "cloudflare" || (typeof navigator !== "undefined" && /Cloudflare-Workers/i.test(navigator.userAgent || ""));
+if (!ON_WORKERS) {
+  setInterval(() => { if (pendingBuckets.size || pendingDaily.size || pendingLeases.size || pendingLeaseDeletes.size) void flushPendingWrites(); }, Math.max(200, METRICS_FLUSH_MS)).unref?.();
+}
 
 export function recordRequest(provider, model, status, latencyMs, ttftMs, usage, estimatedCost, isFallback) {
   provider = provider || "unknown";
