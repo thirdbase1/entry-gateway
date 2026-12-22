@@ -48,7 +48,7 @@ test("marin registration: chat-only, peak base cost, explicit env schedule, no l
   assert.equal(route.protocol, "openai-chat");
   assert.equal(route.id, "deepseek-v4.1-flash-1214");
   assert.equal(route.upstreamModel, "deepseek-v4.1-flash-1214"); // Marin spelling, NOT Fireworks' deepseek-v4p1-*
-  assert.equal(route.provider, "marin");
+  assert.equal(route.provider, "deepseek"); // provider label renamed from "marin" (endpoint unchanged)
   assert.equal(route.upstreamBaseURL, "https://fabric.marin.io/v1");
   assert.equal(route.upstreamApiKeyEnv, "MARIN_API_KEY");
   assert.equal(route.context_window, 1048576);
