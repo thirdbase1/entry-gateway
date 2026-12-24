@@ -163,3 +163,16 @@ test("11. a fully valid configuration reports zero problems", () => {
     assert.equal(count, 0);
   });
 });
+
+test("13. public aliases accept arrays and keyed objects but reject malformed values", () => {
+  withEnv(GOOD_ENV, () => {
+    assert.deepEqual(validateRoute({ ...goodRoute(), aliases: ["claude-haiku-5-5"] }, 0), []);
+    assert.deepEqual(validateRoute({ ...goodRoute(), aliases: { "gemini-4-neon": {} } }, 0), []);
+    assert.ok(validateRoute({ ...goodRoute(), aliases: "claude-haiku-5-5" }, 0).some((p) => p.includes('"aliases" must be')));
+    assert.ok(validateRoute({ ...goodRoute(), aliases: [42] }, 0).some((p) => p.includes("non-empty string")));
+    assert.ok(validateRoute({ ...goodRoute(), aliases: [goodRoute().id] }, 0).some((p) => p.includes("duplicates the route id")));
+    assert.ok(validateRoute({ ...goodRoute(), aliases: ["dup", "dup"] }, 0).some((p) => p.includes("duplicate alias")));
+    assert.ok(validateRoute({ ...goodRoute(), aliases: [" padded "] }, 0).some((p) => p.includes("whitespace")));
+    assert.ok(validateRoute({ ...goodRoute(), id: "model:free", aliases: ["model"] }, 0).some((p) => p.includes("duplicates the route id")));
+  });
+});

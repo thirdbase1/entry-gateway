@@ -23,6 +23,23 @@ No payload translation is performed. A request is routed only to upstreams confi
 
 Provider free tiers are often configured with ids like `qwen3.8-flash:free`. Clients should never see that suffix: the gateway **strips a trailing `:free` (case-insensitive) from every configured route id** and exposes the clean id publicly — in `/v1/models`, routing, metrics, and circuit-breaker keys — while calling the upstream with the **real** id (kept internally as the route's `upstreamModel`; an explicit `upstreamModel` in your config still wins). Legacy clients that still send the `:free` id keep working: the request-side alias resolves to the same stripped model. These are genuinely different models from their paid namesakes, not duplicates — a stripped free route and an explicit paid route for the same public id coexist as priority-ordered fallback candidates.
 
+### Public model aliases: `aliases`
+
+A route can register additional public ids for the **same native route** via `aliases` (an array of strings, or an object whose keys are the aliases). This fixes clients calling `/v1/messages` with an id such as `claude-haiku-5-5` when the provider route is registered under a different public id, and works identically for Gemini `generateContent` and OpenAI Responses routes. Aliases are protocol-scoped: an alias on an `anthropic-messages` route will not match `/v1/chat/completions`.
+
+```json
+{
+  "id": "claude-haiku-5-5-route",
+  "aliases": ["claude-haiku-5-5"],
+  "protocol": "anthropic-messages",
+  "upstreamBaseURL": "https://api.provider.example/v1",
+  "upstreamApiKeyEnv": "PROVIDER_API_KEY",
+  "upstreamModel": "provider-haiku-id"
+}
+```
+
+Aliases appear in `/v1/models` and `/v1/debug/routes`, inherit the route's pricing/reasoning metadata, and use the requested alias for logs, metrics and circuit breakers. The upstream still receives `upstreamModel` (or the route's own `id`), never a client-supplied id; Gemini aliases never enter the upstream URL path. No request or response payload is translated — add one route per native protocol when a provider exposes the same model through more than one API.
+
 ## Admin Dashboard
 
 The dashboard is a static page served at `/admin` (the domain root `/` is the public landing page). By design, opening it creates a signed, read-only session with access to `/metrics`, `/v1/models`, and `/v1/debug/routes`, so those operational views are public when `ADMIN_AUTOAUTH` is enabled (the default). The session cannot call paid proxy routes, which always require a real gateway key.

@@ -59,6 +59,40 @@ export function validateRoute(route, index) {
   if (route.authStyle !== undefined && !KNOWN_AUTH_STYLES.has(route.authStyle)) {
     problems.push(`${where}: unknown authStyle ${JSON.stringify(route.authStyle)} (expected one of ${[...KNOWN_AUTH_STYLES].join(", ")})`);
   }
+  // Public aliases are additional client-facing ids for this same route and
+  // protocol. Reject malformed values at startup rather than letting a typo
+  // silently produce another "No <protocol> route is configured" 404. The
+  // normalization (trim + ":free" stripping) and dedup mirror server.js so
+  // validation and runtime agree on which aliases are actually registered.
+  if (route.aliases !== undefined) {
+    const aliasValues = Array.isArray(route.aliases)
+      ? route.aliases
+      : isPlainObject(route.aliases) ? Object.keys(route.aliases) : null;
+    if (!aliasValues) {
+      problems.push(`${where}: "aliases" must be an array of public ids or an object keyed by public id`);
+    } else {
+      const canonicalId = isNonEmptyString(route.id) ? route.id.replace(/:free$/i, "") : route.id;
+      const seen = new Set();
+      for (const [i, alias] of aliasValues.entries()) {
+        if (!isNonEmptyString(alias)) {
+          problems.push(`${where}: aliases[${i}] must be a non-empty string`);
+          continue;
+        }
+        const trimmed = alias.trim();
+        if (trimmed !== alias) problems.push(`${where}: aliases[${i}] has leading/trailing whitespace`);
+        const normalized = trimmed.replace(/:free$/i, "");
+        if (!normalized) {
+          problems.push(`${where}: aliases[${i}] is empty after normalization`);
+        } else if (normalized === canonicalId) {
+          problems.push(`${where}: aliases[${i}] duplicates the route id ${JSON.stringify(canonicalId)}`);
+        } else if (seen.has(normalized)) {
+          problems.push(`${where}: aliases[${i}] is a duplicate alias ${JSON.stringify(normalized)}`);
+        } else {
+          seen.add(normalized);
+        }
+      }
+    }
+  }
   // The credential is looked up as process.env[upstreamApiKeyEnv] on every
   // proxied request; a missing name is a guaranteed 502 for that route.
   if (!isNonEmptyString(route.upstreamApiKeyEnv)) {
