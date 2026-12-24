@@ -342,6 +342,34 @@ function normalizeRouteFreeId(r) {
   return r;
 }
 
+// ─── Public model aliases ────────────────────────────────────────────────────
+// A route's `aliases` field is an ADDITIONAL list of public ids for that same
+// native route/protocol. It is config-only: clients never get to choose an
+// upstream model or protocol. Canonical route objects stay untouched -- alias
+// entries point at those objects, preserving `id`, `cost`, `reasoning`,
+// `upstreamModel`, and every other billing/routing property.
+//
+// Accept either an array of alias strings or an object whose keys are alias
+// strings (values are per-alias metadata and are ignored here). Normalize the
+// same way public model ids are normalized on the request side: trim and
+// strip a trailing ":free". Dedupe so one route cannot appear twice in a
+// candidate chain (which would cause a redundant retry against itself).
+const aliasStrings = (aliases) => {
+  const values = Array.isArray(aliases)
+    ? aliases
+    : aliases && typeof aliases === "object" ? Object.keys(aliases) : [];
+  const normalized = [];
+  const seen = new Set();
+  for (const a of values) {
+    if (typeof a !== "string" || !a.trim()) continue;
+    const id = publicModelId(a.trim());
+    if (id && !seen.has(id)) { seen.add(id); normalized.push(id); }
+  }
+  return normalized;
+};
+const publicModelId = (model) => typeof model === "string" && FREE_ID_SUFFIX_RE.test(model)
+  ? model.replace(FREE_ID_SUFFIX_RE, "") : model;
+
 const configured = ttlCache(() => [
   ...(parseRouteList("MODEL_ROUTES_JSON")),
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON")),
@@ -393,12 +421,16 @@ function getCandidateIndex() {
   const all = routes();
   if (candidateIndexCache.source === all && candidateIndexCache.index) return candidateIndexCache.index;
   const index = new Map();
-  for (const r of all) {
-    if (r.enabled === false) continue;
-    const key = `${r.id}|${r.protocol}`;
+  const add = (id, r) => {
+    const key = `${id}|${r.protocol}`;
     let list = index.get(key);
     if (!list) { list = []; index.set(key, list); }
     list.push(r);
+  };
+  for (const r of all) {
+    if (r.enabled === false) continue;
+    add(r.id, r);
+    for (const alias of aliasStrings(r.aliases)) if (alias !== r.id) add(alias, r);
   }
   for (const list of index.values()) list.sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100));
   candidateIndexCache = { source: all, index };
@@ -722,7 +754,7 @@ const actionFor = (req, p) => {
   // so anything else is collapsed to the safe non-streaming default.
   return action === "streamGenerateContent" || action === "generateContent" ? action : "generateContent";
 };
-const candidates = (model, p) => getCandidateIndex().get(`${model}|${p}`) || [];
+const candidates = (model, p) => getCandidateIndex().get(`${publicModelId(model)}|${p}`) || [];
 
 // SSRF GUARD: every proxied request and every discovery poll fetches a URL
 // built from operator-configured env vars. If an attacker could ever inject
@@ -757,12 +789,15 @@ export function upstreamHostAllowed(baseURL) {
 
 const upstreamUrl = (r, p, model, action) => {
   const base = r.upstreamBaseURL.replace(/\/$/, "");
+  // Never put a client-facing id (especially an alias) in the upstream URL:
+  // the upstream knows the route by upstreamModel, or by its canonical id.
+  const upstreamModel = r.upstreamModel || r.id || model;
   // actionFor() already allowlists this, but encode it too as defense-in-depth
   // so no crafted segment can ever escape the intended `/models/<id>:<action>`
   // shape regardless of how this function is called.
   const geminiAction = encodeURIComponent(action || "generateContent");
-  const path = r.upstreamPath || (p === "openai-chat" ? "/chat/completions" : p === "openai-responses" ? "/responses" : p === "anthropic-messages" ? "/messages" : `/models/${encodeURIComponent(r.upstreamModel || model)}:${geminiAction}`);
-  const url = `${base}${path.replace("{model}", encodeURIComponent(r.upstreamModel || model))}`;
+  const path = r.upstreamPath || (p === "openai-chat" ? "/chat/completions" : p === "openai-responses" ? "/responses" : p === "anthropic-messages" ? "/messages" : `/models/${encodeURIComponent(upstreamModel)}:${geminiAction}`);
+  const url = `${base}${path.replace("{model}", encodeURIComponent(upstreamModel))}`;
   // Gemini's SSE framing (data: {...} lines, matching the OpenAI/Anthropic
   // shape this gateway's SSE parsing loop already understands) is opt-in
   // via ?alt=sse -- without it, streamGenerateContent returns a bare JSON
@@ -1197,17 +1232,19 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   const requestLease = beginActiveLease("requests", leaseId);
   defer(requestLease.then(() => endActiveLease("requests", leaseId)).catch(() => {}));
 
-  // CRITICAL: the client sends OUR public model id (e.g. "hy3"), but the
-  // upstream provider may expose that model under a different literal
-  // string (e.g. Opencode Zen's real id is "hy3-free"). r.upstreamModel
-  // carries that real id, but it was previously only used for the gemini
-  // URL-path template -- for openai-chat/anthropic-messages the body was
-  // forwarded completely unchanged, silently leaking our internal id to
-  // the upstream instead. Substitute it into the outgoing body whenever
-  // the two differ, for every protocol that carries model in the body.
+  // CRITICAL: the client sends OUR public model id (e.g. "hy3", or an alias
+  // such as "claude-haiku-5-5"), but the upstream provider may expose that
+  // model under a different literal string (e.g. Opencode Zen's real id is
+  // "hy3-free"). r.upstreamModel carries the real id when configured; when
+  // absent, the route's own canonical id is the upstream id. Either way the
+  // client-facing id must NEVER reach the upstream -- with an alias and no
+  // upstreamModel, forwarding req.body unchanged used to 404 upstream with
+  // the alias as the model. Substitute in every protocol that carries a
+  // model in the body.
+  const upstreamModel = r.upstreamModel || r.id;
   let outgoingBody =
-    p !== "gemini-generate" && r.upstreamModel && r.upstreamModel !== model
-      ? { ...req.body, model: r.upstreamModel }
+    p !== "gemini-generate" && upstreamModel !== model
+      ? { ...req.body, model: upstreamModel }
       : req.body;
   // Normalize the canonical reasoning_effort for this exact fallback route.
   outgoingBody = applyReasoningConfig(outgoingBody, r, p);
@@ -1451,8 +1488,8 @@ async function handle(req, res) {
   }
   // Accept legacy ":free"-suffixed client requests too: they route to the
   // same stripped public id, so old callers keep working after the public
-  // catalog switched to clean ids.
-  if (typeof model === "string" && FREE_ID_SUFFIX_RE.test(model)) model = model.replace(FREE_ID_SUFFIX_RE, "");
+  // catalog switched to clean ids and aliases route by their public id too.
+  model = publicModelId(model);
   const action = actionFor(req, p);
   if (!model) return res.status(400).json({ error: { type: "ModelError", message: "A model is required." } });
   const available = candidates(model, p);
@@ -1823,17 +1860,24 @@ app.get("/v1/models", modelsAuth, (_req, res) => {
   }
   if (validUntil !== Infinity) validUntil = Math.min(validUntil, now + 60_000);
   const grouped = new Map();
-  for (const route of allRoutes.filter((route) => route.enabled !== false)) {
-    let entry = grouped.get(route.id);
+  // An alias is a separate CATALOG entry (clients must be able to discover
+  // it) but NOT a separate route object. Add it to the same entry's
+  // protocol-specific route lists so reasoning/cost metadata is inherited.
+  const addToCatalog = (publicId, route) => {
+    let entry = grouped.get(publicId);
     if (!entry) {
-      entry = { id: route.id, object: "model", name: route.name || route.id, owned_by: route.provider || "gateway", protocols: [], context_window: route.context_window, cost: resolvedCostFor(route, now), _routesByProtocol: new Map(), _allRoutes: [] };
-      grouped.set(route.id, entry);
+      entry = { id: publicId, object: "model", name: publicId === route.id ? route.name || route.id : route.name || publicId, owned_by: route.provider || "gateway", protocols: [], context_window: route.context_window, cost: resolvedCostFor(route, now), _routesByProtocol: new Map(), _allRoutes: [] };
+      grouped.set(publicId, entry);
     }
     if (!entry.protocols.includes(route.protocol)) entry.protocols.push(route.protocol);
     const protocolRoutes = entry._routesByProtocol.get(route.protocol) || [];
     protocolRoutes.push(route);
     entry._routesByProtocol.set(route.protocol, protocolRoutes);
     entry._allRoutes.push(route);
+  };
+  for (const route of allRoutes.filter((route) => route.enabled !== false)) {
+    addToCatalog(route.id, route);
+    for (const alias of aliasStrings(route.aliases)) if (alias !== route.id) addToCatalog(alias, route);
   }
   const data = [...grouped.values()].map((entry) => {
     const reasoning_by_protocol = Object.fromEntries([...entry._routesByProtocol].map(([protocolName, protocolRoutes]) => [protocolName, aggregateReasoningMetadata(protocolRoutes)]));
@@ -1854,6 +1898,7 @@ app.get("/v1/debug/routes", metricsAuth, (_req, res) => {
   res.json({
     routes: routes().map(r => ({
       id: r.id,
+      aliases: aliasStrings(r.aliases),
       protocol: r.protocol,
       provider: r.provider,
       upstreamBaseURL: r.upstreamBaseURL,

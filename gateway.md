@@ -740,3 +740,11 @@ Added to the Dockerfile, hitting `/health/live` rather than `/health` for the re
 - `ops-probes.test.js` (new, 4 tests) -- liveness answers without exposing operational detail; readiness is 200 with routes and 503 without; build identity surfaces when configured; `maxBodyBytes` is enforced while the global ceiling still applies to routes that do not set it.
 
 Full suite: `82 tests / 82 pass / 0 fail`, `duration_ms ~20.4s`.
+
+## 2026-12-24: Native-protocol public model aliases (`aliases`)
+
+Runtime logs showed repeated `AI_APICallError: Not Found` / HTTP 404 from a client calling `https://gateway.entry-agents.dev/v1/messages` with `model: claude-haiku-5-5`. The gateway has no payload translation by design, and a model route registered under a different public id produced `No anthropic-messages route is configured for claude-haiku-5-5` before any upstream was contacted. The same class of mismatch affects Google Gemini `generateContent` and OpenAI Responses clients.
+
+Fix: route configs can now declare `aliases` (array or keyed object) with additional public model ids for the same native route. The candidate index and `/v1/models` expose aliases per protocol; requests still select one native protocol and keep the requested alias as their metrics/breaker identity. The upstream body/path continue to use the route's configured `upstreamModel`, so aliases never leak into upstream URLs. Added startup validation for malformed aliases and a regression integration test across all four protocols.
+
+Verification (2026-12-24): `protocol-alias.test.js` + `config-validation.test.js` 14/14 pass; stable suite (all tests excluding the two known-flaky baseline files) 161/161 pass. Two pre-existing flaky tests were confirmed against untouched `main`: `load-autoscale.test.js` "load 1: concurrency shed is OFF by default" fails deterministically in this environment with `0 !== 2` upstream hits; `upstream-abort.test.js` "client disconnect mid-SSE" failed once in the first full run but passes in isolation and in the second full run. Neither touches alias routing.
