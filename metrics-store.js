@@ -214,6 +214,7 @@ async function ensureSchema(query = sql, signal) {
       expires_at_ms BIGINT
     )
   `;
+  signal?.throwIfAborted();
   schemaEnsuredAt = Date.now();
 }
 
@@ -1038,8 +1039,12 @@ function cbCacheSet(key, value) {
   }
 }
 
-export async function getCircuitBreaker(provider, model) {
+const breakerReadExpired = ({ signal, deadlineAt = Infinity } = {}) => signal?.aborted || Date.now() >= deadlineAt;
+
+export async function getCircuitBreaker(provider, model, options = {}) {
+  const { signal } = options;
   const key = cbMemKey(provider, model);
+  if (breakerReadExpired(options)) return defaultCircuitBreaker();
   // Fast path: trust a within-cooldown snapshot written by THIS instance's
   // recordBreaker* calls (see setCircuitState). This is what lets server.js
   // fire-and-forget the durable DB write on the request hot path without the
@@ -1059,11 +1064,17 @@ export async function getCircuitBreaker(provider, model) {
     return value;
   }
   try {
-    await ensureSchema();
-    const rows = await sql`
+    const query = metricsClient(signal);
+    await ensureSchema(query, signal);
+    if (breakerReadExpired(options)) return defaultCircuitBreaker();
+    const rows = await query`
       SELECT state, failures, opened_at FROM gw_circuit_breakers
       WHERE provider = ${provider || "unknown"} AND model = ${model || "unknown"}
     `;
+    if (breakerReadExpired(options)) return defaultCircuitBreaker();
+    // Prefer a local update that won while the DB read was in flight.
+    const concurrentLocal = mem.cbs.get(key);
+    if (concurrentLocal && Date.now() - (concurrentLocal.updatedAt || 0) < CB_COOLDOWN_MS) return { ...concurrentLocal };
     const raw = rows[0];
     if (!raw) {
       const value = defaultCircuitBreaker();
@@ -1080,6 +1091,8 @@ export async function getCircuitBreaker(provider, model) {
     cbCacheSet(key, value);
     return value;
   } catch (error) {
+    // A request-specific deadline is not evidence the metrics DB failed.
+    if (breakerReadExpired(options)) return defaultCircuitBreaker();
     recordDbFailure(error);
     // Fail open: an unreachable circuit-breaker store must never be
     // treated as an OPEN circuit -- that would block a perfectly healthy
@@ -1092,11 +1105,13 @@ export async function getCircuitBreaker(provider, model) {
 // isCircuitOpen deliberately never throws (see the DB health circuit
 // breaker note above) -- both of its call sites in server.js need a clean
 // boolean, and one of them is a bare `await` outside any try/catch.
-export async function isCircuitOpen(provider, model) {
-  const cb = await getCircuitBreaker(provider, model);
+export async function isCircuitOpen(provider, model, options = {}) {
+  if (breakerReadExpired(options)) return false;
+  const cb = await getCircuitBreaker(provider, model, options);
+  if (breakerReadExpired(options)) return false;
   if (cb.state === "open") {
     if (Date.now() - (cb.openedAt || 0) >= cb.cooldownMs) {
-      await setCircuitState(provider, model, "half_open", cb.failures, cb.openedAt);
+      await setCircuitState(provider, model, "half_open", cb.failures, cb.openedAt, options);
       return false; // allow a probe
     }
     return true;
@@ -1104,7 +1119,9 @@ export async function isCircuitOpen(provider, model) {
   return false;
 }
 
-async function setCircuitState(provider, model, state, failures, openedAt) {
+async function setCircuitState(provider, model, state, failures, openedAt, options = {}) {
+  const { signal } = options;
+  if (breakerReadExpired(options)) return;
   const key = cbMemKey(provider, model);
   // Update the synchronous in-instance overlay FIRST so subsequent
   // isCircuitOpen()/getCircuitBreaker() calls on this warm instance see the
@@ -1114,14 +1131,17 @@ async function setCircuitState(provider, model, state, failures, openedAt) {
   cbCacheSet(key, { state, failures, openedAt, threshold: CB_THRESHOLD, cooldownMs: CB_COOLDOWN_MS });
   if (!dbUsable()) return;
   try {
-    await ensureSchema();
-    await sql`
+    const query = metricsClient(signal);
+    await ensureSchema(query, signal);
+    if (breakerReadExpired(options)) return;
+    await query`
       INSERT INTO gw_circuit_breakers (provider, model, state, failures, opened_at)
       VALUES (${provider || "unknown"}, ${model || "unknown"}, ${state}, ${failures}, ${openedAt ?? null})
       ON CONFLICT (provider, model) DO UPDATE SET
         state = EXCLUDED.state, failures = EXCLUDED.failures, opened_at = EXCLUDED.opened_at
     `;
   } catch (error) {
+    if (breakerReadExpired(options)) return;
     recordDbFailure(error);
     // Overlay was already updated above; nothing further to do on failure.
   }
@@ -1258,7 +1278,7 @@ export async function getAllCircuitBreakers() {
 // Cache-specific cancellation is not a database health failure. An
 // optional Gemini cache preflight must never spend the chat's remaining
 // budget waiting on a KV query or cold-start schema setup.
-function kvClient(signal) {
+function metricsClient(signal) {
   return signal ? neon(METRICS_DATABASE_URL, { fetchOptions: { signal } }) : sql;
 }
 const MAX_LOCAL_KV_ENTRIES = 2048;
@@ -1281,7 +1301,7 @@ export async function kvGet(key, { signal } = {}) {
   if (signal?.aborted) return null;
   if (!dbUsable()) return memKvGet(key);
   try {
-    const query = kvClient(signal);
+    const query = metricsClient(signal);
     await ensureSchema(query, signal);
     signal?.throwIfAborted();
     const rows = await query`SELECT value, expires_at_ms FROM gw_kv WHERE key = ${key}`;
@@ -1305,7 +1325,7 @@ export async function kvSet(key, value, ttlSeconds, { signal } = {}) {
     return;
   }
   try {
-    const query = kvClient(signal);
+    const query = metricsClient(signal);
     await ensureSchema(query, signal);
     signal?.throwIfAborted();
     await query`

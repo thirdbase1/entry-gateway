@@ -250,6 +250,19 @@ function remainingRequestTime(res) {
   return gatewayDeadlineAt(res) - Date.now();
 }
 
+// Breaker queries share the request wall-clock budget, rather than starting
+// their own independent multi-second DB deadline immediately before a 504.
+function breakerRequestOptions(res) {
+  const deadlineAt = gatewayDeadlineAt(res);
+  if (!Number.isFinite(deadlineAt)) return {};
+  const remaining = deadlineAt - Date.now();
+  const signal = remaining <= 0
+    ? AbortSignal.abort(new Error("Gateway request deadline exceeded."))
+    : AbortSignal.timeout(Math.min(2_147_483_647, Math.ceil(remaining)));
+  return { signal, deadlineAt };
+}
+
+
 const parseJson = (name, fallback) => {
   try { return process.env[name] ? JSON.parse(process.env[name]) : fallback; }
   catch (e) { console.error(`${name}: invalid JSON: ${e.message}`); return fallback; }
@@ -1376,7 +1389,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   // circuitPrechecked=true so the fallback loop does not re-pay a DB read
   // per candidate; the check still runs here whenever proxy() is entered
   // without that pre-check (direct calls, single-candidate paths).
-  if (!circuitPrechecked && (await isCircuitOpen(breakerId, model))) {
+  if (!circuitPrechecked && (await isCircuitOpen(breakerId, model, breakerRequestOptions(res)))) {
     // Record the attempt (status 0 = rejected before any upstream response)
     // so it is visible in the model's own row, but do NOT count it as an
     // upstream error: nothing reached the provider, so inflating
@@ -1387,6 +1400,17 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     const e = new Error(`Circuit breaker open for ${provider}:${model}`);
     e.circuitOpen = true;
     throw e;
+  }
+
+  if (remainingRequestTime(res) <= 0) {
+    const error = new Error("Gateway request deadline exceeded.");
+    error.gatewayDeadlineExceeded = true;
+    throw error;
+  }
+  if (req.aborted || (res.destroyed && !res.writableEnded)) {
+    const error = new Error("Client disconnected.");
+    error.clientDisconnected = true;
+    throw error;
   }
 
   const started = Date.now();
@@ -1852,7 +1876,7 @@ async function handle(req, res) {
       // of real requests hanging until Vercel's 300s function timeout during
       // a 2026-08-27 Upstash rate-limit incident, since it sat outside the
       // try/catch below with nothing to catch a raw Redis error escaping it.
-      if (await isCircuitOpen(cbProvider, model)) {
+      if (await isCircuitOpen(cbProvider, model, breakerRequestOptions(res))) {
         openCircuitRejections += available.length - i;
         break; // all remaining candidates share this open breaker
       }
@@ -1917,7 +1941,7 @@ async function handle(req, res) {
                 deadlineExceeded = true;
                 break;
               }
-              if (await isCircuitOpen(cbProvider, model)) {
+              if (await isCircuitOpen(cbProvider, model, breakerRequestOptions(res))) {
                 openCircuitRejections += available.length - (i + 1);
                 break;
               }
