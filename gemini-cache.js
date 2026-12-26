@@ -111,14 +111,18 @@ async function sha256Hex(text) {
  * null if caching isn't applicable/available for this call (caller must
  * fall back to sending systemInstruction as-is).
  */
-export async function getOrCreateCachedContent({ model, systemInstruction, apiKey }) {
-  if (!systemInstruction || isGemmaModel(model)) return null;
+export async function getOrCreateCachedContent({ model, systemInstruction, apiKey, signal }) {
+  if (!systemInstruction || isGemmaModel(model) || signal?.aborted) return null;
 
   const text = JSON.stringify(systemInstruction);
   const estimatedTokens = text.length / CHARS_PER_TOKEN_ESTIMATE;
   if (estimatedTokens < minTokensFor(model)) return null; // too small to be worth (or eligible for) explicit caching
 
-  const hash = await sha256Hex(`${model}:${text}`);
+  // A cachedContents resource belongs to the Google project/key that created
+  // it. Scope the cache key to that credential using an opaque digest; never
+  // store the credential or the digest on its own. A key rotation must not
+  // reuse a stale resource from another account.
+  const hash = await sha256Hex(`${await sha256Hex(apiKey)}:${model}:${text}`);
   const now = Date.now();
 
   const existing = await readCacheEntry(hash);
@@ -126,7 +130,9 @@ export async function getOrCreateCachedContent({ model, systemInstruction, apiKe
     return existing.name;
   }
 
+  if (signal?.aborted) return null;
   try {
+    const timeout = AbortSignal.timeout(15000);
     const response = await fetch("https://generativelanguage.googleapis.com/v1beta/cachedContents", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
@@ -135,7 +141,7 @@ export async function getOrCreateCachedContent({ model, systemInstruction, apiKe
         systemInstruction,
         ttl: `${TTL_SECONDS}s`,
       }),
-      signal: AbortSignal.timeout(15000),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (!response.ok) {
       const errText = await response.text().catch(() => "");

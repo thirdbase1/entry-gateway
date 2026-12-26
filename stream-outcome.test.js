@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { createStreamOutcome } from "./stream-outcome.js";
+import { createStreamOutcome, MAX_SSE_EVENT_CHARS } from "./stream-outcome.js";
 
 const line = data => `data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`;
 const observe = (outcome, frame) => { for (const field of frame.split("\n")) outcome.observeLine(field); outcome.finish(); };
@@ -43,6 +43,12 @@ test("role-only, empty, premature EOF, in-band errors and tool calls classified"
   assert.equal(filter.failure(), null);
   const error = createStreamOutcome("anthropic-messages"); observe(error, line({ type: "error", error: { type: "overloaded_error" } }));
   assert.equal(error.failure(), "upstream_stream_error");
+});
+
+test("oversized multiline SSE events fail instead of growing a Worker buffer indefinitely", () => {
+  const result = createStreamOutcome("openai-chat");
+  result.observeLine("data: " + "x".repeat(MAX_SSE_EVENT_CHARS / 2 - 1));
+  assert.throws(() => result.observeLine("data: " + "x".repeat(MAX_SSE_EVENT_CHARS / 2)), /upstream_stream_frame_too_large/);
 });
 
 const GW_KEY = "test-stream-gateway-key-0123456789";

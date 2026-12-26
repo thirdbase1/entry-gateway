@@ -36,12 +36,24 @@
 // works without a real database -- it just won't be cross-instance
 // consistent, which is fine for a single local `node server.js` process.
 
-import { neon } from "@neondatabase/serverless";
+import { neon, neonConfig } from "@neondatabase/serverless";
 
 const MAX_SAMPLES = 500; // capped list length per latency/ttft series
 
 let sql = null;
 if (process.env.GATEWAY_METRICS_DATABASE_URL) {
+  // Metrics must fail open on a *stalled* DB, not merely a rejected one.
+  // Give each HTTP query a fresh signal (a module-scope timeout signal
+  // would expire permanently after the first query). Preserve any caller
+  // cancellation and any injected fetch implementation used by tests.
+  const configured = Number(process.env.GATEWAY_METRICS_QUERY_TIMEOUT_MS || 4000);
+  const timeoutMs = Number.isFinite(configured) && configured > 0 ? Math.min(configured, 15000) : 4000;
+  const originalFetch = neonConfig.fetchFunction;
+  neonConfig.fetchFunction = (url, options = {}) => {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    return (originalFetch ?? globalThis.fetch)(url, { ...options, signal });
+  };
   sql = neon(process.env.GATEWAY_METRICS_DATABASE_URL);
 } else {
   console.error(JSON.stringify({

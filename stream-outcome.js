@@ -2,11 +2,14 @@
 // Chat Completions commonly emits role/usage/heartbeat frames before tokens.
 // A finish_reason or [DONE] is a terminal marker; a clean HTTP EOF alone
 // is NOT a completion. Native protocols have distinct terminal/error events.
+export const MAX_SSE_EVENT_CHARS = 8 * 1024 * 1024;
+
 export function createStreamOutcome(protocol, now = Date.now) {
   let firstByteAt = null, firstProgressAt = null, firstVisibleAt = null;
-  let terminal = false, explicitError = false, observedChat = false;
+  let terminal = false, doneMarker = false, explicitError = false, observedChat = false;
   let finishReason = null;
   let pendingData = [];
+  let pendingChars = 0;
   const progress = (visible = false) => {
     firstProgressAt ??= now();
     if (visible) firstVisibleAt ??= now();
@@ -14,7 +17,7 @@ export function createStreamOutcome(protocol, now = Date.now) {
   const nonempty = value => typeof value === "string" && value.length > 0;
   function observeData(data) {
     data = data.trim();
-    if (data === "[DONE]") { terminal = true; return; }
+    if (data === "[DONE]") { terminal = true; doneMarker = true; return; }
     let value;
     try { value = JSON.parse(data); } catch { return; }
     if (!value || typeof value !== "object") return;
@@ -53,6 +56,7 @@ export function createStreamOutcome(protocol, now = Date.now) {
     if (!pendingData.length) return;
     const data = pendingData.join("\n");
     pendingData = [];
+    pendingChars = 0;
     observeData(data);
   }
   function observeLine(line) {
@@ -60,12 +64,19 @@ export function createStreamOutcome(protocol, now = Date.now) {
     // Comments/event/id fields do not carry model-generation progress.
     line = line.replace(/\r$/, "");
     if (line === "") { flushEvent(); return; }
-    if (line === "data") pendingData.push("");
-    else if (line.startsWith("data:")) pendingData.push(line.slice(5).replace(/^ /, ""));
+    const data = line === "data" ? "" : line.startsWith("data:") ? line.slice(5).replace(/^ /, "") : null;
+    if (data === null) return;
+    pendingChars += data.length + 1;
+    if (pendingChars > MAX_SSE_EVENT_CHARS) {
+      const error = new Error("upstream_stream_frame_too_large");
+      error.streamOutcome = error.message;
+      throw error;
+    }
+    pendingData.push(data);
   }
   return {
     observeBytes() { firstByteAt ??= now(); }, observeLine, finish: flushEvent,
-    snapshot() { return { firstByteAt, firstProgressAt, firstVisibleAt, terminal, explicitError, finishReason, observedChat }; },
+    snapshot() { return { firstByteAt, firstProgressAt, firstVisibleAt, terminal, doneMarker, explicitError, finishReason, observedChat }; },
     // Enforce the known active OpenAI Chat contract. Do not impose a native
     // terminal shape on other providers until their exact wire is tested.
     failure() {

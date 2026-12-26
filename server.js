@@ -21,7 +21,7 @@ import {
 import { evaluateSpendLimit, secondsUntilNextWatMidnight } from "./spend-guard.js";
 import { getOrCreateCachedContent } from "./gemini-cache.js";
 import { createUpstreamAbort, waitForResponseDrain } from "./upstream-abort.js";
-import { createStreamOutcome } from "./stream-outcome.js";
+import { createStreamOutcome, MAX_SSE_EVENT_CHARS } from "./stream-outcome.js";
 import { validateStartupConfig } from "./config-validation.js";
 import { applyTimeTier, nextPricingBoundaryMs, scheduleOfRoute, tierNameOf } from "./pricing-schedule.js";
 import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js";
@@ -1041,6 +1041,28 @@ const CLIENT_ERROR_SNIPPET_MAX = 200;
 // costOf/resolvedCostFor/tieredCost keep their exact existing call sites.
 export { costOf, tieredCost, resolvedCostFor };
 
+// Provider errors are untrusted bodies. Read only a bounded diagnostic
+// prefix, rather than buffering an arbitrarily large 5xx/429 in a Worker.
+async function readUpstreamErrorSnippet(response, maxBytes = 8192) {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let remaining = maxBytes, text = "";
+  try {
+    while (remaining > 0) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = value.subarray(0, remaining);
+      text += decoder.decode(take, { stream: true });
+      remaining -= take.byteLength;
+    }
+    text += decoder.decode();
+  } catch {} finally {
+    try { await reader.cancel(); } catch {}
+  }
+  return text;
+}
+
 export function redactUpstreamDetail(text) {
   return String(text)
     .replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{8,}/g, "[redacted]")
@@ -1143,7 +1165,7 @@ export function normalizeMistralCacheRequest(body, route, protocol) {
   if (protocol !== "openai-chat" || !body || typeof body !== "object") return body;
   let host;
   try { host = new URL(route.upstreamBaseURL).hostname; } catch {}
-  const provider = route.provider?.toLowerCase();
+  const provider = typeof route.provider === "string" ? route.provider.toLowerCase() : undefined;
   // Conifer is a separate upstream contract. Production rejects the SDK's
   // camelCase key on its Mistral-family route; native Mistral's snake_case
   // support does not establish Conifer support. Do not invent a new field.
@@ -1276,6 +1298,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   let streamOutcome;
   let streamLease;
   let usage = null;
+  let attemptRecorded = false;
   // Self-healing in-flight tracking (see beginActiveLease in metrics-store):
   // the old +/- gauge permanently leaked +1 on every dropped decrement and
   // drifted into the thousands. The lease is begun immediately (not awaited
@@ -1353,12 +1376,16 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // Google's *guaranteed* cache-read discount instead of relying on
     // best-effort implicit caching. Any failure here is swallowed --
     // outgoingBody just falls back to the original, unmodified body.
-    if (p === "gemini-generate" && outgoingBody?.systemInstruction) {
+    // The explicit cache endpoint is Google's native API, not the configured
+    // gateway/reseller. Never send another provider's credential to Google.
+    const upstreamOrigin = new URL(r.upstreamBaseURL);
+    if (p === "gemini-generate" && outgoingBody?.systemInstruction && upstreamOrigin.protocol === "https:" && upstreamOrigin.hostname === "generativelanguage.googleapis.com") {
       try {
         const cachedContentName = await getOrCreateCachedContent({
           model: r.upstreamModel || model,
           systemInstruction: outgoingBody.systemInstruction,
           apiKey: key,
+          signal: upstreamAbort.signal,
         });
         if (cachedContentName) {
           const { systemInstruction: _drop, ...rest } = outgoingBody;
@@ -1377,7 +1404,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     });
 
     if (response.status >= 500 || response.status === 429) {
-      const text = await response.text();
+      const text = await readUpstreamErrorSnippet(response);
       defer(recordBreakerFailure(breakerId, model));
       // Record the real upstream status against this model (not just an
       // anonymous provider-level error) so failed attempts on one model
@@ -1385,7 +1412,8 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       // provider errors sitting next to a different model's clean 2xx row.
       recordUpstreamError(provider, model);
       recordRequest(provider, model, response.status, Date.now() - started, ttft, null, null, isFallback);
-      const e = new Error(`Upstream ${response.status}: ${text.slice(0, 500)}`);
+      attemptRecorded = true;
+      const e = new Error(`Upstream ${response.status}: ${redactUpstreamDetail(text)}`);
       e.retryable = true;
       throw e;
     }
@@ -1451,8 +1479,17 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? ""; // keep the last (possibly incomplete) line for next round
+        if (buffer.length > MAX_SSE_EVENT_CHARS) {
+          const error = new Error("upstream_stream_frame_too_large");
+          error.streamOutcome = error.message;
+          try { await reader.cancel(error); } catch {}
+          throw error;
+        }
         for (const line of lines) {
-          streamOutcome.observeLine(line);
+          try { streamOutcome.observeLine(line); } catch (error) {
+            try { await reader.cancel(error); } catch {}
+            throw error;
+          }
           if (line.startsWith("data:") && line.slice(5).trim() !== "[DONE]")
             try { usage = mergeUsage(usage, usageOf(JSON.parse(line.slice(5).trim()))); } catch {}
         }
@@ -1463,7 +1500,10 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
         // Do not deliver a success terminal marker for a role/usage/thought-
         // only response. If no bytes escaped, the ordinary fallback loop can
         // safely try another candidate; otherwise the transport fails closed.
-        if (response.ok && progress.terminal && streamOutcome.failure() === "upstream_stream_no_output") {
+        // OpenAI-compatible APIs can send a final usage-only event AFTER
+        // finish_reason=stop but BEFORE [DONE]. Read it before classifying
+        // failure, so the user's actual provider-reported spend is retained.
+        if (response.ok && progress.doneMarker && streamOutcome.failure() === "upstream_stream_no_output") {
           const error = new Error("upstream_stream_no_output");
           error.streamOutcome = error.message;
           try { await reader.cancel(error); } catch {}
@@ -1541,7 +1581,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       // breaker failure and no upstream error: the provider did nothing
       // wrong, and counting client aborts against it opened breakers on
       // healthy providers and polluted upstream_errors.
-      recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
+      if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
     } else if (!e.retryable && !e.configError) {
       defer(recordBreakerFailure(breakerId, model));
       recordUpstreamError(provider, model);
@@ -1697,7 +1737,7 @@ async function handle(req, res) {
         otherFailures += 1;
       } else {
         failures.push(`${provider}: ${redactUpstreamDetail(e.message)}`);
-        console.error(JSON.stringify({ type: "upstream_failure", requestId: id, model, protocol: p, provider, error: e.message }));
+        console.error(JSON.stringify({ type: "upstream_failure", requestId: id, model, protocol: p, provider, error: redactUpstreamDetail(e.message) }));
         if (e.circuitOpen) {
           openCircuitRejections += 1;
         } else {
