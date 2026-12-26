@@ -34,8 +34,15 @@ function startMockUpstream(log) {
     req.on("data", (c) => (body += c));
     req.on("end", () => {
       log.push(req.url);
+      if (req.url.includes(":streamGenerateContent?alt=sse")) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end('data: {"candidates":[{"index":0,"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n');
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ id: "x", object: "chat.completion", choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+      res.end(JSON.stringify(req.url.includes(":generateContent")
+        ? { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] }
+        : { id: "x", object: "chat.completion", choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
     });
   });
   return server;

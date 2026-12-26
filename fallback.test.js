@@ -104,7 +104,8 @@ test("handle() fails closed instead of retrying after a mid-stream upstream fail
           const collected = [];
           res.on("data", (chunk) => collected.push(chunk.toString()));
           res.on("end", () => resolve({ statusCode: res.statusCode, headers: res.headers, chunks: collected, ended: true }));
-          res.on("error", reject);
+          res.on("aborted", () => resolve({ statusCode: res.statusCode, headers: res.headers, chunks: collected, ended: false }));
+          res.on("error", error => { if (error.code === "ECONNRESET") resolve({ statusCode: res.statusCode, headers: res.headers, chunks: collected, ended: false }); else reject(error); });
         },
       );
       req.on("error", reject);
@@ -116,12 +117,12 @@ test("handle() fails closed instead of retrying after a mid-stream upstream fail
       setTimeout(() => reject(new Error("Response never ended -- connection left hanging open")), 5000);
     });
 
-    // The client should see candidate #1's partial data, then a clean
-    // close -- not a second candidate's response and not a hang.
+    // The client should see candidate #1's partial data, then a failed
+    // transport close -- not a second candidate's response and not a hang.
     assert.equal(statusCode, 200, "should have gotten candidate #1's headers, already sent before it failed");
     assert.match(chunks.join(""), /partial/, "should have received candidate #1's partial chunk before the drop");
     assert.doesNotMatch(chunks.join(""), /should not be reached/, "must NOT have fallen through to candidate #2 after headers were already sent");
-    assert.equal(ended, true, "response must be cleanly closed, not left hanging");
+    assert.equal(ended, false, "truncated upstream response must NOT look like a clean HTTP200 EOF");
     assert.equal(healthyHits.count, 0, "candidate #2 (healthy fallback) must never receive a request once headers were already sent by candidate #1");
   } finally {
     gateway.close();

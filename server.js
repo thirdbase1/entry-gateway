@@ -20,7 +20,9 @@ import {
 } from "./metrics-store.js";
 import { evaluateSpendLimit, secondsUntilNextWatMidnight } from "./spend-guard.js";
 import { getOrCreateCachedContent } from "./gemini-cache.js";
-import { createUpstreamAbort } from "./upstream-abort.js";
+import { createUpstreamAbort, waitForResponseDrain } from "./upstream-abort.js";
+import { createStreamOutcome, MAX_SSE_EVENT_CHARS } from "./stream-outcome.js";
+import { nonstreamFailure } from "./nonstream-outcome.js";
 import { validateStartupConfig } from "./config-validation.js";
 import { applyTimeTier, nextPricingBoundaryMs, scheduleOfRoute, tierNameOf } from "./pricing-schedule.js";
 import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js";
@@ -87,6 +89,7 @@ app.use((req, res, next) => {
   requestIdCounter = (requestIdCounter + 1) >>> 0;
   const id = `gw_${Date.now()}_${requestIdCounter.toString(36).padStart(6, "0")}`;
   res.locals.requestId = id;
+  res.locals.requestStartedAt = Date.now();
   res.setHeader("x-gateway-request-id", id);
   next();
 });
@@ -230,7 +233,35 @@ let discovered = [];
 // The default per-attempt upstream hard-timeout (routes may override with
 // timeoutMs). Exposed via /metrics definitions so the dashboard can
 // distinguish "p95/p99 sit at the timeout ceiling" from ordinary clusters.
-const DEFAULT_UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 120000);
+const positiveTimeout = (value, fallback) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = positiveTimeout(process.env.UPSTREAM_TIMEOUT_MS, 120000);
+// vercel.json explicitly sets maxDuration=300s. Reserve 15s for handling
+// terminal errors and persisting metrics, across the whole fallback chain.
+// Self-hosted routes retain their configured per-attempt limits unless an
+// operator explicitly sets a total deadline.
+const configuredGatewayTimeoutMs = positiveTimeout(process.env.GATEWAY_REQUEST_TIMEOUT_MS, process.env.VERCEL ? 285000 : Infinity);
+// An environment override may shorten, never exceed, this deployment's
+// configured 300s Vercel maxDuration minus its best-effort cleanup margin.
+const GATEWAY_REQUEST_TIMEOUT_MS = process.env.VERCEL ? Math.min(configuredGatewayTimeoutMs, 285000) : configuredGatewayTimeoutMs;
+function gatewayDeadlineAt(res) {
+  return (res.locals?.requestStartedAt ?? Date.now()) + GATEWAY_REQUEST_TIMEOUT_MS;
+}
+function remainingRequestTime(res) {
+  return gatewayDeadlineAt(res) - Date.now();
+}
+
+// Breaker queries share the request wall-clock budget, rather than starting
+// their own independent multi-second DB deadline immediately before a 504.
+function breakerRequestOptions(res) {
+  const deadlineAt = gatewayDeadlineAt(res);
+  if (!Number.isFinite(deadlineAt)) return {};
+  const remaining = deadlineAt - Date.now();
+  const signal = remaining <= 0
+    ? AbortSignal.abort(new Error("Gateway request deadline exceeded."))
+    : AbortSignal.timeout(Math.min(2_147_483_647, Math.ceil(remaining)));
+  return { signal, deadlineAt };
+}
+
 
 const parseJson = (name, fallback) => {
   try { return process.env[name] ? JSON.parse(process.env[name]) : fallback; }
@@ -819,6 +850,25 @@ const headers = (r, p) => {
   if (p === "anthropic-messages" && r.anthropicVersion) h["anthropic-version"] = r.anthropicVersion;
   return h;
 };
+// Provider-native write TTL breakdowns are mutually exclusive. Do not
+// infer writes from uncached prompt tokens. Official schemas:
+// https://developers.openai.com/api/docs/guides/prompt-caching
+// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+const reportedTokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+function cacheWriteDetailsOf(u, promptDetails) {
+  const openai = promptDetails.cache_write_tokens_details;
+  const openaiShort = reportedTokenCount(openai?.ttl_30m_tokens);
+  const openaiLong = reportedTokenCount(openai?.ttl_12h_tokens);
+  if (openaiShort !== undefined && openaiLong !== undefined) return { "30m": openaiShort, "12h": openaiLong };
+  const anthropic = u.cache_creation ?? promptDetails.cache_creation;
+  const claudeShort = reportedTokenCount(anthropic?.ephemeral_5m_input_tokens);
+  const claudeLong = reportedTokenCount(anthropic?.ephemeral_1h_input_tokens);
+  if (claudeShort !== undefined && claudeLong !== undefined) return { "5m": claudeShort, "1h": claudeLong };
+  return undefined;
+}
+const cacheWriteDetailTotal = details => details ? Object.values(details).reduce((sum, n) => sum + n, 0) : undefined;
+const matchingCacheWriteDetails = (details, total) => cacheWriteDetailTotal(details) === total ? details : undefined;
+
 const usageOf = x => {
   // Anthropic's streaming Messages API only reports cache_creation_input_tokens
   // and cache_read_input_tokens on the message_start event, and there they're
@@ -844,12 +894,15 @@ const usageOf = x => {
   // reports cache hits correctly too, not just OpenAI/Anthropic-shaped
   // ones.
   const cacheRead = u.cache_read_input_tokens ?? u.cache_read_tokens ?? u.cached_tokens ?? promptDetails.cached_tokens ?? u.cachedContentTokenCount ?? u.prompt_cache_hit_tokens ?? 0;
-  const cacheWrite = u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? u.cache_write_tokens ?? promptDetails.cache_write_tokens ?? 0;
+  const writeDetails = cacheWriteDetailsOf(u, promptDetails);
+  const cacheWrite = reportedTokenCount(u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? u.cache_write_tokens ?? promptDetails.cache_write_tokens) ?? cacheWriteDetailTotal(writeDetails) ?? 0;
+  const completeWriteDetails = matchingCacheWriteDetails(writeDetails, cacheWrite);
   return {
     input: u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? 0,
     output: u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? 0,
     cache_read: cacheRead,
     cache_write: cacheWrite,
+    ...(completeWriteDetails ? { cache_write_details: completeWriteDetails } : {}),
     reasoning: u.reasoning_tokens ?? completionDetails.reasoning_tokens ?? u.thoughtsTokenCount ?? 0
   };
 };
@@ -865,11 +918,16 @@ const usageOf = x => {
 function mergeUsage(prev, next) {
   if (!next) return prev;
   if (!prev) return next;
+  const cacheWrite = Math.max(prev.cache_write || 0, next.cache_write || 0);
+  // Later sparse usage events do not erase a complete earlier breakdown.
+  // Never combine different snapshots into invented lifetime counts.
+  const details = matchingCacheWriteDetails(next.cache_write_details, cacheWrite) ?? matchingCacheWriteDetails(prev.cache_write_details, cacheWrite);
   return {
     input: Math.max(prev.input || 0, next.input || 0),
     output: Math.max(prev.output || 0, next.output || 0),
     cache_read: Math.max(prev.cache_read || 0, next.cache_read || 0),
-    cache_write: Math.max(prev.cache_write || 0, next.cache_write || 0),
+    cache_write: cacheWrite,
+    ...(details ? { cache_write_details: details } : {}),
     reasoning: Math.max(prev.reasoning || 0, next.reasoning || 0),
   };
 }
@@ -909,11 +967,63 @@ const CACHE_RATE_MULTIPLIERS_BY_PREFIX = [
   ["gemini-", { cacheRead: 0.1, cacheWrite: 0 }],
   ["gemma-", { cacheRead: 0.1, cacheWrite: 0 }],
 ];
-function cacheRateMultipliersFor(routeId) {
+// Native list-price ratios must not be inferred from a client alias or
+// reseller label. A reseller can explicitly configure its negotiated rates.
+const NATIVE_GPT_WRITE_MODEL = /^gpt-(?:5\.6|6(?:\.\d+)?)-(?:astra|sol|terra|luna)(?:-\d{4}-\d{2}-\d{2})?$/;
+function nativeWritePricingFamily(route) {
+  let url;
+  try { url = new URL(route.upstreamBaseURL); } catch { return null; }
+  if (url.protocol !== "https:") return null;
+  const host = url.hostname;
+  const upstreamModel = route.upstreamModel || route.id || "";
+  if (host === "api.openai.com" && ["openai-responses", "openai-chat"].includes(route.protocol) && NATIVE_GPT_WRITE_MODEL.test(upstreamModel)) return "openai";
+  if (host === "api.anthropic.com" && route.protocol === "anthropic-messages" && upstreamModel.startsWith("claude-")) return "anthropic";
+  return null;
+}
+function cacheRateMultipliersFor(route) {
+  const upstreamModel = route.upstreamModel || route.id || "";
+  const nativePricing = nativeWritePricingFamily(route);
+  if (nativePricing === "anthropic") return { cacheRead: 0.1, cacheWrite: 1.25 };
+  if (nativePricing === "openai") {
+    const highReadDiscount = /^gpt-6(?:\.3-astra|\.2-(?:astra|sol)|\.1-(?:sol|terra))(?:-|$)/.test(upstreamModel);
+    return { cacheRead: highReadDiscount ? 0.05 : 0.1, cacheWrite: 1.25 };
+  }
+  // Preserve existing operator-established legacy route fallbacks.
   for (const [prefix, multipliers] of CACHE_RATE_MULTIPLIERS_BY_PREFIX) {
-    if (routeId && routeId.startsWith(prefix)) return multipliers;
+    if (route.id && route.id.startsWith(prefix)) return multipliers;
   }
   return null;
+}
+
+// One resolver for request estimates and catalog prices. It receives
+// already-applied time/context config so inherited explicit rates are never
+// overwritten merely because a higher-context band changes input price.
+function resolvedCacheRates(route, cost) {
+  const nativePricing = nativeWritePricingFamily(route);
+  const fallback = cacheRateMultipliersFor(route);
+  const input = cost.input || 0;
+  const nativeShort = nativePricing === "openai" ? cost.cache_write_30m :
+    nativePricing === "anthropic" ? cost.cache_write_5m : undefined;
+  const rates = {
+    cache_read: cost.cache_read ?? input * (fallback?.cacheRead ?? 1),
+    // Aggregate-only usage has no lifetime information. Preserve the
+    // configured flat rate or native default; an unknown reseller uses
+    // the same input-rate estimate disclosed in its catalog.
+    cache_write: cost.cache_write ?? nativeShort ?? input * (fallback?.cacheWrite ?? 1),
+  };
+  for (const key of ["cache_write_30m", "cache_write_12h", "cache_write_5m", "cache_write_1h"]) {
+    if (cost[key] !== undefined) rates[key] = cost[key];
+  }
+  if (nativePricing === "openai") {
+    rates.cache_write_30m ??= cost.cache_write ?? input * 1.25;
+    // Extended write latency/price is documented for Responses, not Chat
+    // Completions. Never invent a reseller or unsupported protocol rate.
+    if (route.protocol === "openai-responses") rates.cache_write_12h ??= input * 2.5;
+  } else if (nativePricing === "anthropic") {
+    rates.cache_write_5m ??= cost.cache_write ?? input * 1.25;
+    rates.cache_write_1h ??= input * 2;
+  }
+  return rates;
 }
 
 // Matches cost-object keys like "context_over_200k" or "context_over_272k".
@@ -981,6 +1091,14 @@ function cacheBreakdownOf(r, u) {
   return { uncachedInput, cacheRead, cacheWrite };
 }
 
+function normalizedUsageOf(r, usage) {
+  if (!usage) return usage;
+  const { uncachedInput, cacheRead, cacheWrite } = cacheBreakdownOf(r, usage);
+  const { cache_write_details: details, ...base } = usage;
+  const completeDetails = matchingCacheWriteDetails(details, cacheWrite);
+  return { ...base, input: uncachedInput, cache_read: cacheRead, cache_write: cacheWrite, ...(completeDetails ? { cache_write_details: completeDetails } : {}) };
+}
+
 // costOf accepts an optional 3rd arg (the request-start timestamp) so the
 // time tier is evaluated as of REQUEST START, not response completion: a long
 // stream that crosses a peak boundary mid-flight bills at the regime the
@@ -995,10 +1113,14 @@ const costOf = (r, u, atMs) => {
   // get the original cost object back untouched (reference-equal).
   const timeApplied = applyTimeTier(r.cost, scheduleOfRoute(r), atMs).cost;
   const cost = tieredCost(timeApplied, uncachedInput + cacheRead + cacheWrite);
-  const fallbackMultipliers = cacheRateMultipliersFor(r.id);
-  const cacheReadRate = cost.cache_read ?? (fallbackMultipliers ? (cost.input || 0) * fallbackMultipliers.cacheRead : (cost.input || 0));
-  const cacheWriteRate = cost.cache_write ?? (fallbackMultipliers ? (cost.input || 0) * fallbackMultipliers.cacheWrite : (cost.input || 0));
-  return ((uncachedInput / 1e6) * (cost.input || 0) + (cacheRead / 1e6) * cacheReadRate + (cacheWrite / 1e6) * cacheWriteRate + ((u.output || 0) / 1e6) * (cost.output || 0)) * (r.billingMultiplier ?? 1);
+  const rates = resolvedCacheRates(r, cost);
+  const writeDetails = matchingCacheWriteDetails(u.cache_write_details, cacheWrite);
+  // Explicit lifetime buckets are mutually exclusive. Never invent writes
+  // from uncached prompt tokens or combine inconsistent snapshots.
+  const cacheWriteCost = writeDetails
+    ? Object.entries(writeDetails).reduce((sum, [ttl, tokens]) => sum + tokens * (rates[`cache_write_${ttl}`] ?? rates.cache_write), 0)
+    : cacheWrite * rates.cache_write;
+  return ((uncachedInput / 1e6) * (cost.input || 0) + (cacheRead / 1e6) * rates.cache_read + cacheWriteCost / 1e6 + ((u.output || 0) / 1e6) * (cost.output || 0)) * (r.billingMultiplier ?? 1);
 };
 
 // ─── Metrics + circuit breakers ──────────────────────────────────────────────
@@ -1029,6 +1151,28 @@ const CLIENT_ERROR_SNIPPET_MAX = 200;
 // trip. Exporting pure functions does not change any runtime behavior --
 // costOf/resolvedCostFor/tieredCost keep their exact existing call sites.
 export { costOf, tieredCost, resolvedCostFor };
+
+// Provider errors are untrusted bodies. Read only a bounded diagnostic
+// prefix, rather than buffering an arbitrarily large 5xx/429 in a Worker.
+async function readUpstreamErrorSnippet(response, maxBytes = 8192) {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let remaining = maxBytes, text = "";
+  try {
+    while (remaining > 0) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = value.subarray(0, remaining);
+      text += decoder.decode(take, { stream: true });
+      remaining -= take.byteLength;
+    }
+    text += decoder.decode();
+  } catch {} finally {
+    try { await reader.cancel(); } catch {}
+  }
+  return text;
+}
 
 export function redactUpstreamDetail(text) {
   return String(text)
@@ -1122,6 +1266,36 @@ export function needsSessionAffinity(provider, model, upstreamBaseURL) {
   return NEEDS_SESSION_AFFINITY_HOSTS.has(host);
 }
 
+// AI SDK's openai-compatible client forwards unknown providerOptions as
+// literal JSON keys, so Entry's `promptCacheKey` ends up camelCase on the
+// wire. Mistral's Chat API accepts `prompt_cache_key` only; schema validation
+// rejects the camelCase key (and its native schema has no `user` field).
+// Scope this adapter to the provider/host, not the public model alias: a
+// fallback to a third-party endpoint may have a different wire contract.
+export function normalizeMistralCacheRequest(body, route, protocol) {
+  if (protocol !== "openai-chat" || !body || typeof body !== "object") return body;
+  let host;
+  try { host = new URL(route.upstreamBaseURL).hostname; } catch {}
+  const provider = typeof route.provider === "string" ? route.provider.toLowerCase() : undefined;
+  // Conifer is a separate upstream contract. Production rejects the SDK's
+  // camelCase key on its Mistral-family route; native Mistral's snake_case
+  // support does not establish Conifer support. Do not invent a new field.
+  // Preserve a deliberately supplied snake_case value and unrelated fields.
+  const mistralFamily = [route.id, route.upstreamModel].some(value =>
+    typeof value === "string" && /(?:^|\/)mistral(?:[-_.]|$)/i.test(value)
+  );
+  if (provider === "conifer" && mistralFamily) {
+    const { promptCacheKey: _unsupported, ...rest } = body;
+    return rest;
+  }
+  if (provider !== "mistral" && host !== "api.mistral.ai") return body;
+  const { promptCacheKey, user: _user, ...rest } = body;
+  if (typeof rest.prompt_cache_key !== "string" && typeof promptCacheKey === "string" && promptCacheKey.length > 0) {
+    rest.prompt_cache_key = promptCacheKey;
+  }
+  return rest;
+}
+
 function derivePromptCacheKey(body) {
   try {
     const messages = Array.isArray(body?.messages) ? body.messages : [];
@@ -1166,16 +1340,24 @@ function derivePromptCacheKey(body) {
 // keeps the invocation alive until the writes settle. Outside Vercel (long-
 // lived Docker/node processes) the old fire-and-forget path is correct.
 const VERCEL_REQ_CONTEXT = Symbol.for("@vercel/request-context");
+// Workers' imported waitUntil resolves the *current* invocation by itself.
+// Inject the function (never a request's mutable ctx) from worker.js so
+// Node/Vercel builds do not import the cloudflare:workers virtual module.
+let cloudflareWaitUntil;
+export function installCloudflareWaitUntil(register) { cloudflareWaitUntil = register; }
 const defer = (p) => {
   if (!p || typeof p.catch !== "function") return;
   const guarded = p.catch(e => console.error(JSON.stringify({ type: "metrics_bg_error", error: e instanceof Error ? e.message : String(e) })));
   try {
+    if (cloudflareWaitUntil) { cloudflareWaitUntil(guarded); return; }
     const ctx = globalThis[VERCEL_REQ_CONTEXT]?.get?.();
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(guarded);
       return;
     }
-  } catch {}
+  } catch (error) {
+    console.error(JSON.stringify({ type: "metrics_waituntil_registration_failed", runtime: IS_WORKERS ? "cloudflare" : "node", error: error instanceof Error ? error.message : String(error) }));
+  }
 };
 
 async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, circuitPrechecked = false) {
@@ -1207,7 +1389,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   // circuitPrechecked=true so the fallback loop does not re-pay a DB read
   // per candidate; the check still runs here whenever proxy() is entered
   // without that pre-check (direct calls, single-candidate paths).
-  if (!circuitPrechecked && (await isCircuitOpen(breakerId, model))) {
+  if (!circuitPrechecked && (await isCircuitOpen(breakerId, model, breakerRequestOptions(res)))) {
     // Record the attempt (status 0 = rejected before any upstream response)
     // so it is visible in the model's own row, but do NOT count it as an
     // upstream error: nothing reached the provider, so inflating
@@ -1220,9 +1402,25 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     throw e;
   }
 
+  if (remainingRequestTime(res) <= 0) {
+    const error = new Error("Gateway request deadline exceeded.");
+    error.gatewayDeadlineExceeded = true;
+    throw error;
+  }
+  if (req.aborted || (res.destroyed && !res.writableEnded)) {
+    const error = new Error("Client disconnected.");
+    error.clientDisconnected = true;
+    throw error;
+  }
+
   const started = Date.now();
   let ttft = null;
-  let streaming = false;
+  let firstByteMs = null;
+  let firstVisibleMs = null;
+  let streamOutcome;
+  let streamLease;
+  let usage = null;
+  let attemptRecorded = false;
   // Self-healing in-flight tracking (see beginActiveLease in metrics-store):
   // the old +/- gauge permanently leaked +1 on every dropped decrement and
   // drifted into the thousands. The lease is begun immediately (not awaited
@@ -1230,99 +1428,102 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   // begin settles so the DELETE can never race ahead of the INSERT.
   const leaseId = `${id}:${Math.random().toString(36).slice(2, 10)}`;
   const requestLease = beginActiveLease("requests", leaseId);
-  defer(requestLease.then(() => endActiveLease("requests", leaseId)).catch(() => {}));
-
-  // CRITICAL: the client sends OUR public model id (e.g. "hy3", or an alias
-  // such as "claude-haiku-5-5"), but the upstream provider may expose that
-  // model under a different literal string (e.g. Opencode Zen's real id is
-  // "hy3-free"). r.upstreamModel carries the real id when configured; when
-  // absent, the route's own canonical id is the upstream id. Either way the
-  // client-facing id must NEVER reach the upstream -- with an alias and no
-  // upstreamModel, forwarding req.body unchanged used to 404 upstream with
-  // the alias as the model. Substitute in every protocol that carries a
-  // model in the body.
-  const upstreamModel = r.upstreamModel || r.id;
-  let outgoingBody =
-    p !== "gemini-generate" && upstreamModel !== model
-      ? { ...req.body, model: upstreamModel }
-      : req.body;
-  // Normalize the canonical reasoning_effort for this exact fallback route.
-  outgoingBody = applyReasoningConfig(outgoingBody, r, p);
-
-  // DPHN's OpenAI-compatible endpoint rejects an empty `tools` array and
-  // rejects `tool_choice` when no tools are present. The AI SDK can emit
-  // those fields for a normal text-only turn, so normalize the no-tools
-  // shape before forwarding. Keep non-empty tool calls unchanged.
-  if (p === "openai-chat" && Array.isArray(outgoingBody?.tools) && outgoingBody.tools.length === 0) {
-    const { tools: _tools, tool_choice: _toolChoice, ...withoutEmptyTools } = outgoingBody;
-    outgoingBody = withoutEmptyTools;
-  }
-
-  // Pin gpt-5.6-family FreeModel requests, AND every api.b.ai-hosted model
-  // (deepseek-v4-flash-vision-exp, glm-5.3-flash, qwen3.8-flash -- added
-  // 2026-08-28), to a stable per-session cache key so best-effort implicit
-  // caching has a real chance of hitting on every step, not just when luck
-  // lands us on the same backend machine.
-  //
-  // Found 2026-08-28: confirmed live (two sequential direct calls via the
-  // admin reasoning-probe route, same >1024-token prefix) that all three
-  // api.b.ai models DO cache correctly when repeat requests land on the
-  // same backend -- cached_tokens went from 0 to ~2048/1920 on the second
-  // call. So "these models don't cache in production" is the exact same
-  // root cause as the gpt-5.6 bug this key was built for: nothing sent a
-  // session-affinity hint, so concurrent real users' requests scatter
-  // across api.b.ai's backend replicas instead of reliably landing warm.
-  // Matched by upstreamBaseURL rather than by provider, since api.b.ai's
-  // three routes are labelled with three different provider values
-  // (deepseek/zai/qwen, matching each model's real creator for pricing
-  // purposes) despite sharing one physical backend that needs the same
-  // affinity treatment.
-  //
-  // Scoped to openai-chat only (not blanket-applied) since that protocol
-  // label is also used for Claude routes proxied through a translation
-  // layer that may not tolerate -- or even want -- an OpenAI-specific field.
-  if (p === "openai-chat" && needsSessionAffinity(r.provider, model, r.upstreamBaseURL) && !outgoingBody.prompt_cache_key) {
-    const cacheKey = derivePromptCacheKey(req.body);
-    if (cacheKey) outgoingBody = { ...outgoingBody, prompt_cache_key: cacheKey };
-  }
-
-  // Transparent Gemini explicit context caching (see gemini-cache.js for
-  // the full rationale): if this request carries a systemInstruction big
-  // enough to be cache-eligible, swap it out for a `cachedContent`
-  // reference so the (large, byte-identical-every-turn) system prompt gets
-  // Google's *guaranteed* cache-read discount instead of relying on
-  // best-effort implicit caching. Any failure here is swallowed --
-  // outgoingBody just falls back to the original, unmodified body.
-  if (p === "gemini-generate" && outgoingBody?.systemInstruction) {
-    try {
-      const cachedContentName = await getOrCreateCachedContent({
-        model: r.upstreamModel || model,
-        systemInstruction: outgoingBody.systemInstruction,
-        apiKey: key,
-      });
-      if (cachedContentName) {
-        const { systemInstruction: _drop, ...rest } = outgoingBody;
-        outgoingBody = { ...rest, cachedContent: cachedContentName };
-      }
-    } catch (e) {
-      console.error(JSON.stringify({ type: "gemini_cache_wire_error", model, message: e.message }));
-    }
-  }
-
-  // Abort the upstream fetch on the hard timeout OR as soon as the client
-  // disconnects (res close) -- without this, an abandoned SSE stream keeps
-  // consuming upstream provider tokens until the timeout fires.
+  // Register real in-flight leases before awaiting a long provider stream.
+  defer(requestLease.then(() => scheduleWindowFlush()));
   const upstreamAbort = createUpstreamAbort({
-    req,
-    res,
-    requestId: id,
-    model,
-    protocol: p,
-    provider,
-    timeoutMs: Number(r.timeoutMs || process.env.UPSTREAM_TIMEOUT_MS || 120000),
+    req, res, requestId: id, model, protocol: p, provider,
+    timeoutMs: positiveTimeout(r.timeoutMs, DEFAULT_UPSTREAM_TIMEOUT_MS),
+    gatewayDeadlineAt: gatewayDeadlineAt(res),
   });
-
   try {
+    if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason;
+
+    // CRITICAL: the client sends OUR public model id (e.g. "hy3", or an alias
+    // such as "claude-haiku-5-5"), but the upstream provider may expose that
+    // model under a different literal string (e.g. Opencode Zen's real id is
+    // "hy3-free"). r.upstreamModel carries the real id when configured; when
+    // absent, the route's own canonical id is the upstream id. Either way the
+    // client-facing id must NEVER reach the upstream -- with an alias and no
+    // upstreamModel, forwarding req.body unchanged used to 404 upstream with
+    // the alias as the model. Substitute in every protocol that carries a
+    // model in the body.
+    const upstreamModel = r.upstreamModel || r.id;
+    let outgoingBody =
+      p !== "gemini-generate" && upstreamModel !== model
+        ? { ...req.body, model: upstreamModel }
+        : req.body;
+    // Normalize the canonical reasoning_effort for this exact fallback route.
+    outgoingBody = applyReasoningConfig(outgoingBody, r, p);
+    outgoingBody = normalizeMistralCacheRequest(outgoingBody, r, p);
+
+    // DPHN's OpenAI-compatible endpoint rejects an empty `tools` array and
+    // rejects `tool_choice` when no tools are present. The AI SDK can emit
+    // those fields for a normal text-only turn, so normalize the no-tools
+    // shape before forwarding. Keep non-empty tool calls unchanged.
+    if (p === "openai-chat" && Array.isArray(outgoingBody?.tools) && outgoingBody.tools.length === 0) {
+      const { tools: _tools, tool_choice: _toolChoice, ...withoutEmptyTools } = outgoingBody;
+      outgoingBody = withoutEmptyTools;
+    }
+
+    // Pin gpt-5.6-family FreeModel requests, AND every api.b.ai-hosted model
+    // (deepseek-v4-flash-vision-exp, glm-5.3-flash, qwen3.8-flash -- added
+    // 2026-08-28), to a stable per-session cache key so best-effort implicit
+    // caching has a real chance of hitting on every step, not just when luck
+    // lands us on the same backend machine.
+    //
+    // Found 2026-08-28: confirmed live (two sequential direct calls via the
+    // admin reasoning-probe route, same >1024-token prefix) that all three
+    // api.b.ai models DO cache correctly when repeat requests land on the
+    // same backend -- cached_tokens went from 0 to ~2048/1920 on the second
+    // call. So "these models don't cache in production" is the exact same
+    // root cause as the gpt-5.6 bug this key was built for: nothing sent a
+    // session-affinity hint, so concurrent real users' requests scatter
+    // across api.b.ai's backend replicas instead of reliably landing warm.
+    // Matched by upstreamBaseURL rather than by provider, since api.b.ai's
+    // three routes are labelled with three different provider values
+    // (deepseek/zai/qwen, matching each model's real creator for pricing
+    // purposes) despite sharing one physical backend that needs the same
+    // affinity treatment.
+    //
+    // Scoped to openai-chat only (not blanket-applied) since that protocol
+    // label is also used for Claude routes proxied through a translation
+    // layer that may not tolerate -- or even want -- an OpenAI-specific field.
+    if (p === "openai-chat" && needsSessionAffinity(r.provider, model, r.upstreamBaseURL) && !outgoingBody.prompt_cache_key) {
+      const cacheKey = derivePromptCacheKey(req.body);
+      if (cacheKey) outgoingBody = { ...outgoingBody, prompt_cache_key: cacheKey };
+    }
+
+    // Transparent Gemini explicit context caching (see gemini-cache.js for
+    // the full rationale): if this request carries a systemInstruction big
+    // enough to be cache-eligible, swap it out for a `cachedContent`
+    // reference so the (large, byte-identical-every-turn) system prompt gets
+    // Google's *guaranteed* cache-read discount instead of relying on
+    // best-effort implicit caching. Any failure here is swallowed --
+    // outgoingBody just falls back to the original, unmodified body.
+    // The explicit cache endpoint is Google's native API, not the configured
+    // gateway/reseller. Never send another provider's credential to Google.
+    const upstreamOrigin = new URL(r.upstreamBaseURL);
+    if (p === "gemini-generate" && outgoingBody?.systemInstruction && !outgoingBody.cachedContent && upstreamOrigin.protocol === "https:" && upstreamOrigin.hostname === "generativelanguage.googleapis.com") {
+      try {
+        const cachedContentName = await getOrCreateCachedContent({
+          model: r.upstreamModel || model,
+          systemInstruction: outgoingBody.systemInstruction,
+          apiKey: key,
+          signal: upstreamAbort.signal,
+          // Optional caching may use at most a quarter of this attempt's
+          // remaining time, preserving the generation budget on short routes.
+          maxWaitMs: Math.floor(Math.min(remainingRequestTime(res), positiveTimeout(r.timeoutMs, DEFAULT_UPSTREAM_TIMEOUT_MS) - (Date.now() - started)) / 4),
+        });
+        if (cachedContentName) {
+          const { systemInstruction: _drop, ...rest } = outgoingBody;
+          outgoingBody = { ...rest, cachedContent: cachedContentName };
+        }
+      } catch (e) {
+        console.error(JSON.stringify({ type: "gemini_cache_wire_error", model, message: e.message }));
+      }
+    }
+
+    if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason;
     const response = await fetch(upstreamUrl(r, p, model, action), {
       method: "POST",
       headers: headers(r, p),
@@ -1331,7 +1532,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     });
 
     if (response.status >= 500 || response.status === 429) {
-      const text = await response.text();
+      const text = await readUpstreamErrorSnippet(response);
       defer(recordBreakerFailure(breakerId, model));
       // Record the real upstream status against this model (not just an
       // anonymous provider-level error) so failed attempts on one model
@@ -1339,7 +1540,8 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       // provider errors sitting next to a different model's clean 2xx row.
       recordUpstreamError(provider, model);
       recordRequest(provider, model, response.status, Date.now() - started, ttft, null, null, isFallback);
-      const e = new Error(`Upstream ${response.status}: ${text.slice(0, 500)}`);
+      attemptRecorded = true;
+      const e = new Error(`Upstream ${response.status}: ${redactUpstreamDetail(text)}`);
       e.retryable = true;
       throw e;
     }
@@ -1359,17 +1561,52 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // re-emitted under the gateway's own name above, so it can never arrive at
     // the client under a header that looks like it might be ours.
 
-    let usage = null;
-    const contentType = response.headers.get("content-type") || "";
+    const contentType = (response.headers.get("content-type") || "").toLowerCase();
 
+    const expectsSse = p === "gemini-generate" ? action === "streamGenerateContent" : outgoingBody.stream === true;
+    if (response.ok && expectsSse && !contentType.includes("text/event-stream")) {
+      // HTTP200 JSON/HTML in response to an SSE request is not a successful
+      // token stream. Cancel without handing an invalid response to the SDK.
+      await response.body?.cancel().catch(() => {});
+      const error = new Error("upstream_stream_unexpected_content_type");
+      error.streamOutcome = error.message;
+      throw error;
+    }
+    if (response.ok && expectsSse && !response.body) {
+      const error = new Error("upstream_stream_no_body");
+      error.streamOutcome = error.message;
+      throw error;
+    }
     if (!response.body || !contentType.includes("text/event-stream")) {
       const text = await response.text();
-      try { usage = usageOf(JSON.parse(text)); } catch {}
+      if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+      let parsed, parseFailure = false;
+      try { parsed = JSON.parse(text); } catch { parseFailure = true; }
+      // Preserve genuine reported usage even when the provider returned an
+      // error payload under HTTP 2xx. Do not invent usage for truncated JSON.
+      if (!parseFailure) { try { usage = usageOf(parsed); } catch {} }
+      if (response.ok) {
+        const failure = !text.trim() ? "upstream_nonstream_empty_body" : parseFailure ? "upstream_nonstream_invalid_json" : nonstreamFailure(p, parsed, outgoingBody);
+        if (failure) {
+          // The body has already been fully consumed (or is absent), and no
+          // bytes have escaped to the caller. Ordinary fallback and the
+          // existing catch can record this as one upstream/breaker failure.
+          const error = new Error(failure);
+          error.streamOutcome = failure;
+          throw error;
+        }
+      }
+      if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
       res.send(text);
     } else {
-      streaming = true;
-      const streamLease = beginActiveLease("streams", `${leaseId}:s`);
-      defer(streamLease.then(() => endActiveLease("streams", `${leaseId}:s`)).catch(() => {}));
+      streamLease = beginActiveLease("streams", `${leaseId}:s`);
+      defer(streamLease.then(() => scheduleWindowFlush()));
+      const expectedCandidates = p === "gemini-generate" ? outgoingBody.generationConfig?.candidateCount : outgoingBody.n;
+      streamOutcome = createStreamOutcome(p, Date.now, expectedCandidates, value => {
+        // Use the same complete event for metering and outcome classification;
+        // individual data lines are not necessarily standalone JSON.
+        try { usage = mergeUsage(usage, usageOf(value)); } catch {}
+      });
       const reader = response.body.getReader();
       // Persistent decoder + carry-over buffer: an SSE "data: {...}" frame
       // (especially the final one carrying usage) can land split across two
@@ -1386,34 +1623,89 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
         if (upstreamAbort.isAborted()) {
           // Client is gone: cancel the reader so the upstream connection is
           // released immediately instead of draining the rest of the stream.
-          try { await reader.cancel("Client disconnected"); } catch {}
-          break;
+          try { await reader.cancel(upstreamAbort.signal.reason); } catch {}
+          // A stopped stream is not a successful response. Let the shared
+          // catch classify the first cause rather than reset a breaker or
+          // count an incomplete attempt as a clean completion.
+          throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
         }
         const { done, value } = await reader.read();
         if (done) break;
-        if (ttft === null) ttft = Date.now() - started;
+        streamOutcome.observeBytes();
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? ""; // keep the last (possibly incomplete) line for next round
-        for (const line of lines)
-          if (line.startsWith("data:") && line.slice(5).trim() !== "[DONE]")
-            try { usage = mergeUsage(usage, usageOf(JSON.parse(line.slice(5).trim()))); } catch {}
+        if (buffer.length > MAX_SSE_EVENT_CHARS) {
+          const error = new Error("upstream_stream_frame_too_large");
+          error.streamOutcome = error.message;
+          try { await reader.cancel(error); } catch {}
+          throw error;
+        }
+        for (const line of lines) {
+          try { streamOutcome.observeLine(line); } catch (error) {
+            try { await reader.cancel(error); } catch {}
+            throw error;
+          }
+        }
+        const progress = streamOutcome.snapshot();
+        firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
+        ttft = progress.firstProgressAt === null ? null : progress.firstProgressAt - started;
+        firstVisibleMs = progress.firstVisibleAt === null ? null : progress.firstVisibleAt - started;
+        // Do not deliver a false success marker for a role/usage-only
+        // response or an unfinished choice in a multi-choice response. If no bytes escaped, the ordinary fallback loop can
+        // safely try another candidate; otherwise the transport fails closed.
+        // OpenAI-compatible APIs can send a final usage-only event AFTER
+        // finish_reason=stop but BEFORE [DONE]. Read it before classifying
+        // failure, so the user's actual provider-reported spend is retained.
+        const terminalFailure = response.ok && progress.doneMarker ? streamOutcome.failure() : null;
+        if (terminalFailure) {
+          const error = new Error(terminalFailure);
+          error.streamOutcome = error.message;
+          try { await reader.cancel(error); } catch {}
+          throw error;
+        }
+        // Parsing a large ready chunk can itself consume the remaining budget.
+        // Do not commit the chunk after expiration while timers are waiting.
+        if (upstreamAbort.isAborted()) {
+          try { await reader.cancel(upstreamAbort.signal.reason); } catch {}
+          throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+        }
+        // In-band errors are forwarded unchanged but marked failed at EOF.
+
         // Backpressure: if the client socket is saturated, wait for drain
         // instead of buffering the whole stream in memory. Without this a
         // slow client + fast provider turns into unbounded heap growth on
         // long generations. isAborted above still cuts the loop promptly;
         // drain also resolves on close so a gone client cannot hang us.
         if (!res.write(value)) {
-          await new Promise((resolve) => {
-            const done = () => { res.off("drain", done); res.off("close", done); resolve(); };
-            res.once("drain", done);
-            res.once("close", done);
-          });
+          try {
+            await waitForResponseDrain(res, upstreamAbort.signal);
+          } catch (error) {
+            try { await reader.cancel(error); } catch {}
+            throw error;
+          }
         }
       }
-      // Flush any trailing partial line left in the buffer after the stream ends.
-      if (buffer.startsWith("data:") && buffer.slice(5).trim() !== "[DONE]")
-        try { usage = mergeUsage(usage, usageOf(JSON.parse(buffer.slice(5).trim()))); } catch {}
+      if (upstreamAbort.isAborted()) {
+        throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+      }
+      // Preserve reported usage from a trailing event, but don't fabricate
+      // a blank delimiter from an empty buffer: a partial terminal event at
+      // EOF was never dispatched to the client's SSE parser.
+      buffer += decoder.decode();
+      if (buffer.length) streamOutcome.observeLine(buffer);
+      streamOutcome.finish();
+      const progress = streamOutcome.snapshot();
+      firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
+      ttft = progress.firstProgressAt === null ? null : progress.firstProgressAt - started;
+      firstVisibleMs = progress.firstVisibleAt === null ? null : progress.firstVisibleAt - started;
+      const failure = response.ok ? streamOutcome.failure() : null;
+      if (failure) {
+        const error = new Error(failure);
+        error.streamOutcome = failure;
+        throw error;
+      }
+      if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
       res.end();
     }
 
@@ -1430,27 +1722,39 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // read time with no protocol info available, which is exactly the
     // bug that regressed DeepSeek's hit rate (89.94% -> 47.35%) when
     // cacheHitRate's formula was first generalized. See cacheBreakdownOf().
-    const normalizedUsage = usage ? { ...usage, input: cacheBreakdownOf(r, usage).uncachedInput, cache_read: cacheBreakdownOf(r, usage).cacheRead, cache_write: cacheBreakdownOf(r, usage).cacheWrite } : usage;
+    const normalizedUsage = normalizedUsageOf(r, usage);
 
-    defer(recordBreakerSuccess(breakerId, model));
+    if (response.ok) defer(recordBreakerSuccess(breakerId, model));
     recordRequest(provider, model, response.status, latencyMs, ttft, normalizedUsage, estimatedCost, isFallback);
-    log({ requestId: id, model, protocol: p, provider, status: response.status, latencyMs, ttftMs: ttft, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, pricingTier, isFallback });
+    log({ requestId: id, model, protocol: p, provider, status: response.status, latencyMs, ttftMs: ttft, firstByteMs, firstVisibleMs, streamTerminal: streamOutcome?.snapshot().terminal, streamFinishReason: streamOutcome?.snapshot().finishReason, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, pricingTier, isFallback });
   } catch (e) {
     // The 5xx/429 branch records the failure before throwing so it can retain
     // the real upstream status. Only network-level failures reach this catch
     // unrecorded; counting retryable responses again would trip the breaker
     // twice per failed attempt and double the upstream-error metric.
-    if (upstreamAbort.reason() === "client") {
+    // If a provider already returned real usage before truncation, account
+    // for those reported tokens even though the response itself failed.
+    const failedUsage = normalizedUsageOf(r, usage) ?? null;
+    const failedCost = usage ? costOf(r, usage, started) : null;
+    const abortReason = upstreamAbort.reason();
+    if (abortReason === "client") {
+      if (e instanceof Error) e.clientDisconnected = true;
       // The CALLER hung up (abandoned request or mid-stream disconnect).
       // Record the attempt (status 0) so volume still reconciles, but no
       // breaker failure and no upstream error: the provider did nothing
       // wrong, and counting client aborts against it opened breakers on
       // healthy providers and polluted upstream_errors.
-      recordRequest(provider, model, 0, Date.now() - started, ttft, null, null, isFallback);
+      if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
+    } else if (abortReason === "deadline") {
+      // The shared fallback-chain budget expired, not the provider's own
+      // allotted timeout. Keep any real usage and the attempt count, but do
+      // not trip the breaker or mark a healthy provider as an upstream error.
+      if (e instanceof Error) e.gatewayDeadlineExceeded = true;
+      if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
     } else if (!e.retryable && !e.configError) {
       defer(recordBreakerFailure(breakerId, model));
       recordUpstreamError(provider, model);
-      recordRequest(provider, model, 0, Date.now() - started, ttft, null, null, isFallback);
+      recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
     } else if (e.configError) {
       // Config errors are deterministic GATEWAY-side problems (missing
       // secret / invalid upstream URL): count the attempt for observability
@@ -1459,9 +1763,21 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       // configError too, so exactly one recordRequest lands per attempt).
       recordRequest(provider, model, 0, Date.now() - started, ttft, null, null, isFallback);
     }
+    // Staged upstream headers must not contaminate fallback/JSON error
+    // responses when an attempt failed before writing any bytes.
+    if (!res.headersSent) {
+      for (const name of res.getHeaderNames()) if (forwardableResponseHeader(name) || name === "x-upstream-request-id") res.removeHeader(name);
+    }
+    console.error(JSON.stringify({ type: "upstream_attempt_failed", requestId: id, model, protocol: p, provider, elapsedMs: Date.now() - started, firstByteMs, ttftMs: ttft, firstVisibleMs, abortReason, streamOutcome: e.streamOutcome ?? null, headersSent: res.headersSent }));
     throw e;
   } finally {
     upstreamAbort.cleanup();
+    // End only after the upstream lifetime is over, then flush metrics on
+    // BOTH success and failure; handle() returns early after success.
+    defer(Promise.all([
+      requestLease.then(() => endActiveLease("requests", leaseId)),
+      streamLease?.then(() => endActiveLease("streams", `${leaseId}:s`)),
+    ]).then(() => scheduleWindowFlush()));
   }
 }
 
@@ -1513,6 +1829,7 @@ async function handle(req, res) {
   // in the README.
   let openCircuitRejections = 0;
   let otherFailures = 0;
+  let deadlineExceeded = false;
   // STABILITY: one breaker/metrics identity per model id, regardless of how
   // many provider routes serve it. Every failure path in this handler and in
   // proxy() records against THIS key rather than the individual candidate's
@@ -1534,6 +1851,7 @@ async function handle(req, res) {
     // silently swallowed by the catch below as "just another failure" --
     // leaving the client connection half-written and never closed. Fail
     // closed instead: stop trying candidates and cleanly end the stream.
+    if (req.aborted || (res.destroyed && !res.writableEnded) || remainingRequestTime(res) <= 0) break;
     if (res.headersSent) {
       console.error(JSON.stringify({ type: "upstream_mid_stream_failure", requestId: id, model, protocol: p, failures }));
       break;
@@ -1558,16 +1876,33 @@ async function handle(req, res) {
       // of real requests hanging until Vercel's 300s function timeout during
       // a 2026-08-27 Upstash rate-limit incident, since it sat outside the
       // try/catch below with nothing to catch a raw Redis error escaping it.
-      if (await isCircuitOpen(cbProvider, model)) {
+      if (await isCircuitOpen(cbProvider, model, breakerRequestOptions(res))) {
         openCircuitRejections += available.length - i;
         break; // all remaining candidates share this open breaker
       }
+    }
+    // Breaker lookup may itself use the remaining request budget. Do not
+    // claim an attempt or do further provider preparation after expiration.
+    if (remainingRequestTime(res) <= 0) {
+      deadlineExceeded = true;
+      break;
     }
     try {
       const skipProxyCheck = breakerChecked && i === firstViableIndex;
       await proxy(req, res, r, p, model, action, id, i > 0, cbProvider, skipProxyCheck);
       return;
     } catch (e) {
+      if (e.clientDisconnected || req.aborted || (res.destroyed && !res.writableEnded)) {
+        // No caller remains to receive a fallback. Do not contact another
+        // provider, even when no headers were sent by this attempt.
+        break;
+      }
+      if (e.gatewayDeadlineExceeded) {
+        deadlineExceeded = true;
+        // There is no time left to try another provider. No breaker checks
+        // (which may await a metrics read) after the shared deadline expired.
+        break;
+      }
       // proxy() owns ALL breaker/metrics recording for real upstream failures
       // (5xx/429 inline, network/stream errors in its own catch, circuit-open
       // before the try). This handler must NOT re-record them or every failure
@@ -1584,7 +1919,7 @@ async function handle(req, res) {
         otherFailures += 1;
       } else {
         failures.push(`${provider}: ${redactUpstreamDetail(e.message)}`);
-        console.error(JSON.stringify({ type: "upstream_failure", requestId: id, model, protocol: p, provider, error: e.message }));
+        console.error(JSON.stringify({ type: "upstream_failure", requestId: id, model, protocol: p, provider, error: redactUpstreamDetail(e.message) }));
         if (e.circuitOpen) {
           openCircuitRejections += 1;
         } else {
@@ -1596,12 +1931,24 @@ async function handle(req, res) {
           // another candidate. Preserves the exact threshold semantics:
           // the attempt that reaches CB_THRESHOLD is the last upstream call.
           if (available.length > 1 && i + 1 < available.length) {
+            // The provider timeout may have been the first cause even if the
+            // gateway budget expired before this catch got CPU time. Preserve
+            // the real failure accounting above, but never spend the remaining
+            // chain budget probing breaker state or starting another attempt.
             for (let spin = 0; spin < 5; spin += 1) {
               await Promise.resolve();
-              if (await isCircuitOpen(cbProvider, model)) {
+              if (remainingRequestTime(res) <= 0) {
+                deadlineExceeded = true;
+                break;
+              }
+              if (await isCircuitOpen(cbProvider, model, breakerRequestOptions(res))) {
                 openCircuitRejections += available.length - (i + 1);
                 break;
               }
+            }
+            if (deadlineExceeded || remainingRequestTime(res) <= 0) {
+              deadlineExceeded = true;
+              break;
             }
             if (openCircuitRejections > 0 && otherFailures > 0) {
               // Chain just tripped mid-request: remaining candidates would
@@ -1621,8 +1968,11 @@ async function handle(req, res) {
   // requests into one flush per METRICS_FLUSH_MS window instead of a full
   // bucket write per request. See metrics-store.js's micro-batcher.
   defer(scheduleWindowFlush());
+  if (req.aborted || (res.destroyed && !res.writableEnded)) return;
   if (!res.headersSent) {
-    if (openCircuitRejections > 0 && otherFailures === 0) {
+    if (deadlineExceeded || remainingRequestTime(res) <= 0) {
+      res.status(504).json({ error: { type: "GatewayTimeoutError", message: "Gateway request deadline exceeded.", requestId: id, failures } });
+    } else if (openCircuitRejections > 0 && otherFailures === 0) {
       // Every candidate was refused locally by its circuit breaker -- no
       // upstream was contacted on this request, so a 502 "All compatible
       // upstream routes failed" would misattribute a gateway-side rejection
@@ -1634,12 +1984,10 @@ async function handle(req, res) {
       res.status(502).json({ error: { type: "UpstreamError", message: "All compatible upstream routes failed.", requestId: id, failures } });
     }
   } else if (!res.writableEnded) {
-    // Headers (and likely partial body) already went out on a prior
-    // candidate that then failed mid-stream. There is no way to signal
-    // an error to the client inside an already-started SSE/JSON stream,
-    // so the best we can do is close the connection cleanly instead of
-    // leaving it hanging open forever.
-    res.end();
+    // A normal EOF looks like a successful HTTP200 stream to SDKs. Once
+    // any bytes have escaped we must not retry another route or append a
+    // possibly malformed frame. Terminate the transport as failed instead.
+    res.destroy();
   }
 }
 
@@ -1717,6 +2065,7 @@ app.get("/health", async (_req, res) => {
     activeRequests,
     activeStreams,
     metricsBackend: usingDb() ? "postgres" : "in-memory (single instance only)",
+    runtime: IS_WORKERS ? "cloudflare" : process.env.VERCEL ? "vercel" : "node",
     load: gatewayLoadSnapshot(),
     version: process.env.GATEWAY_VERSION || undefined,
     gitSha: process.env.GIT_SHA || process.env.VERCEL_GIT_COMMIT_SHA || undefined,
@@ -1764,6 +2113,8 @@ app.get("/metrics", metricsAuth, async (req, res) => {
     // these numbers the same way they are produced. Additive metadata only.
     definitions: {
       upstreamTimeoutMs: DEFAULT_UPSTREAM_TIMEOUT_MS,
+      gatewayRequestTimeoutMs: Number.isFinite(GATEWAY_REQUEST_TIMEOUT_MS) ? GATEWAY_REQUEST_TIMEOUT_MS : null,
+      ttft: "first semantic generation progress (reasoning, text, refusal, tool), not first raw SSE byte; request logs also include firstByteMs and firstVisibleMs",
       requests: "upstream attempts, one record per candidate tried (fallback attempts included); a client request that exhausted N routes counts N - use requests minus fallbacks for an approximation of client-visible requests",
       status0: "status code 0 marks an attempt that produced no upstream response: client disconnect, timeout, circuit-open rejection, or gateway config error",
       upstreamErrors: "attempts that failed against an actual upstream: 5xx/429 responses, transport errors, and timeouts - excludes client disconnects, circuit-open rejections, and gateway config errors",
@@ -1805,38 +2156,14 @@ function resolvedCostFor(r, atMs) {
   // estimator above re-introduces the 2026-08-19 class of bug for every
   // scheduled route (display AND real debit would use peak rates off-peak).
   const timeApplied = applyTimeTier(r.cost, scheduleOfRoute(r), atMs).cost;
-  const fallback = cacheRateMultipliersFor(r.id);
-  if (!fallback) {
-    // No cache fallback to bake in -- but still expose the time-applied
-    // rates (and the schedule itself, below) rather than the static base.
-    return timeApplied === r.cost ? r.cost : timeApplied;
-  }
-  const resolved = {
-    ...timeApplied,
-    cache_read: timeApplied.cache_read ?? (timeApplied.input || 0) * fallback.cacheRead,
-    cache_write: timeApplied.cache_write ?? (timeApplied.input || 0) * fallback.cacheWrite,
-  };
-  // Also resolve cache_read/cache_write inside every context_over_Nk tier
-  // object, using THAT TIER's own (possibly higher) input rate -- not the
-  // base rate -- for the fallback multiplier. Added 2026-08-19 alongside
-  // the app-side fix that made resolveCostTier() (apps/web/lib/models.ts)
-  // actually match tiers other than the hardcoded 200k one: without this,
-  // a large-context gpt-5.6 request crossing into its 272k tier would
-  // apply the tier's higher input/output rate but still get the BASE
-  // tier's cache_read rate (e.g. luna's $0.02, from 0.1x of the $0.20
-  // base input) instead of the correct $0.04 (0.1x of the tier's $0.40
-  // input) -- a smaller, second-order version of the same
-  // undiscounted-relative-to-the-right-rate class of bug.
+  const resolved = { ...timeApplied, ...resolvedCacheRates(r, timeApplied) };
+  // Context overrides inherit rates from the raw, time-applied base before
+  // fallback pricing is derived. Reuse costOf's exact precedence.
   for (const key of Object.keys(resolved)) {
     if (!CONTEXT_TIER_KEY_RE.test(key)) continue;
-    const tier = resolved[key];
-    if (!tier || (typeof tier.input !== "number" && typeof tier.output !== "number")) continue;
-    const tierInput = typeof tier.input === "number" ? tier.input : timeApplied.input || 0;
-    resolved[key] = {
-      ...tier,
-      cache_read: tier.cache_read ?? (tierInput * fallback.cacheRead),
-      cache_write: tier.cache_write ?? (tierInput * fallback.cacheWrite),
-    };
+    const tier = timeApplied[key];
+    if (!tier || typeof tier !== "object") continue;
+    resolved[key] = { ...tier, ...resolvedCacheRates(r, { ...timeApplied, ...tier }) };
   }
   return resolved;
 }

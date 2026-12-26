@@ -36,13 +36,26 @@
 // works without a real database -- it just won't be cross-instance
 // consistent, which is fine for a single local `node server.js` process.
 
-import { neon } from "@neondatabase/serverless";
+import { neon, neonConfig } from "@neondatabase/serverless";
 
 const MAX_SAMPLES = 500; // capped list length per latency/ttft series
 
+const METRICS_DATABASE_URL = process.env.GATEWAY_METRICS_DATABASE_URL;
 let sql = null;
-if (process.env.GATEWAY_METRICS_DATABASE_URL) {
-  sql = neon(process.env.GATEWAY_METRICS_DATABASE_URL);
+if (METRICS_DATABASE_URL) {
+  // Metrics must fail open on a *stalled* DB, not merely a rejected one.
+  // Give each HTTP query a fresh signal (a module-scope timeout signal
+  // would expire permanently after the first query). Preserve any caller
+  // cancellation and any injected fetch implementation used by tests.
+  const configured = Number(process.env.GATEWAY_METRICS_QUERY_TIMEOUT_MS || 4000);
+  const timeoutMs = Number.isFinite(configured) && configured > 0 ? Math.min(configured, 15000) : 4000;
+  const originalFetch = neonConfig.fetchFunction;
+  neonConfig.fetchFunction = (url, options = {}) => {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    return (originalFetch ?? globalThis.fetch)(url, { ...options, signal });
+  };
+  sql = neon(METRICS_DATABASE_URL);
 } else {
   console.error(JSON.stringify({
     type: "metrics_store_fallback",
@@ -97,9 +110,10 @@ function dbUsable() {
 // CREATE TABLE IF NOT EXISTS is idempotent and cheap, so this is safe to
 // re-run on every cold start (memoized per warm instance) and to retry
 // again after a DB-circuit cooldown elapses.
-async function ensureSchema() {
+async function ensureSchema(query = sql, signal) {
   if (schemaEnsuredAt !== null) return;
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_metrics_buckets (
       scope TEXT NOT NULL,
       name TEXT NOT NULL,
@@ -133,7 +147,8 @@ async function ensureSchema() {
   // lat/ttft sample arrays are intentionally NOT kept per day -- they
   // are unbounded-ish per row and only matter for the live percentile
   // view, which stays on the cumulative table.
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_metrics_daily (
       day DATE NOT NULL,
       scope TEXT NOT NULL,
@@ -154,7 +169,8 @@ async function ensureSchema() {
       PRIMARY KEY (day, scope, name)
     )
   `;
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_metrics_gauges (
       name TEXT PRIMARY KEY,
       value BIGINT NOT NULL DEFAULT 0
@@ -166,14 +182,16 @@ async function ensureSchema() {
   // set. Additive 2026-10-10; the old gw_metrics_gauges rows are left
   // untouched (no destructive migration -- the counters there are simply no
   // longer read for activeRequests/activeStreams).
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_active_leases (
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
       expires_at_ms BIGINT NOT NULL
     )
   `;
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_circuit_breakers (
       provider TEXT NOT NULL,
       model TEXT NOT NULL,
@@ -188,13 +206,15 @@ async function ensureSchema() {
   // enforced in application code (expires_at_ms check on read), matching
   // how it already worked against Redis (no cron eviction needed at this
   // volume; a stale row is just a few hundred bytes).
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_kv (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
       expires_at_ms BIGINT
     )
   `;
+  signal?.throwIfAborted();
   schemaEnsuredAt = Date.now();
 }
 
@@ -586,6 +606,7 @@ let flushInFlight = false;
 // statement per touched (scope,name) bucket, one per touched daily row, and
 // at most one lease upsert + one lease delete statement -- all in parallel.
 async function performFlush() {
+  sweepLeaseTracking(Date.now());
   if (pendingBuckets.size === 0 && pendingDaily.size === 0 && pendingLeases.size === 0 && pendingLeaseDeletes.size === 0) return;
   if (!dbUsable()) {
     // DB health circuit is open: these events cannot reach the database
@@ -599,12 +620,10 @@ async function performFlush() {
       const [day, scope, name] = key.split("|");
       drainDailyDeltaToMem(day, scope, name, acc);
     }
-    for (const l of pendingLeases.values()) if (!l.ended) memLeaseBucket(l.kind).set(l.id, l.expiresAtMs);
-    for (const id of pendingLeaseDeletes) for (const ids of memLeases.values()) ids.delete(id);
     pendingBuckets.clear();
     pendingDaily.clear();
-    pendingLeases.clear();
-    pendingLeaseDeletes.clear();
+    // Lease mutations are idempotent and remain recoverable until their TTL.
+    // Do not drop live begins or deletes while the DB circuit is cooling down.
     return;
   }
   const buckets = [...pendingBuckets.entries()];
@@ -615,9 +634,12 @@ async function performFlush() {
   pendingDaily.clear();
   pendingLeases.clear();
   pendingLeaseDeletes.clear();
+  // Once snapshotted, an upsert may reach the DB even if its transport
+  // fails ambiguously. End must subsequently queue a real DELETE.
+  for (const lease of leaseUpserts) if (!lease.ended) possiblyPersistedLeases.set(lease.id, lease);
   try {
     await ensureSchema();
-    await Promise.all([
+    const results = await Promise.allSettled([
       ...buckets.map(([key, acc]) => {
         const [scope, name] = key.split("|");
         const stmt = buildBucketFlushStatement(scope, name, acc);
@@ -630,6 +652,17 @@ async function performFlush() {
       }),
       ...buildLeaseFlushStatements(leaseUpserts, leaseDeletes).map((stmt) => sql.query(stmt.text, stmt.params)),
     ]);
+    // A failed counter must not release flush ordering while another query
+    // is still writing an active lease; a subsequent DELETE could otherwise
+    // overtake its INSERT. Every query has its own bounded deadline.
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+    for (const id of leaseDeletes) {
+      if (!localActiveLeases.has(id)) {
+        possiblyPersistedLeases.delete(id);
+        endedLeaseTombstones.delete(id);
+      }
+    }
   } catch (error) {
     recordDbFailure(error);
     // Degrade this whole window to the in-memory fallback rather than lose
@@ -642,8 +675,19 @@ async function performFlush() {
       const [day, scope, name] = key.split("|");
       drainDailyDeltaToMem(day, scope, name, acc);
     }
-    for (const l of leaseUpserts) if (!l.ended) memLeaseBucket(l.kind).set(l.id, l.expiresAtMs);
-    for (const id of leaseDeletes) for (const ids of memLeases.values()) ids.delete(id);
+    // Unlike additive counters, retrying these ID-keyed lease mutations is
+    // safe after ambiguous transport outcomes. Never replay an ended begin
+    // or overwrite a newer pending mutation from another request.
+    const now = Date.now();
+    for (const lease of leaseUpserts) {
+      if (localActiveLeases.get(lease.id) === lease && lease.expiresAtMs > now && !pendingLeases.has(lease.id)) {
+        pendingLeases.set(lease.id, lease);
+      }
+    }
+    for (const id of leaseDeletes) {
+      const ended = endedLeaseTombstones.get(id);
+      if (ended && ended.expiresAtMs > now && !localActiveLeases.has(id)) pendingLeaseDeletes.add(id);
+    }
   }
 }
 
@@ -683,8 +727,9 @@ let windowFlushTimer = null;
 let windowFlushWaiters = [];
 let windowFlushScheduledAt = 0;
 export function scheduleWindowFlush() {
-  if (process.env.VERCEL) {
+  if (process.env.VERCEL || ON_WORKERS) {
     // Serverless: eager flush (see above). Returns the real flush promise.
+    // Workers must not share a delayed timer and its I/O across requests.
     return flushPendingWrites();
   }
   const now = Date.now();
@@ -869,83 +914,76 @@ export async function getGauge(name) {
 // every lease instantly and report 0 active forever); read lazily so tests
 // (and operators) can tune it without a redeploy.
 const activeLeaseTtlMs = () => Math.max(1_000, Number(process.env.ACTIVE_LEASE_TTL_MS || 360_000));
-const memLeases = new Map(); // kind -> Map(id -> expiresAtMs)
+// Authoritative in-process lifecycle, independent of transport state.
+// DB rows cover other instances; local identities also cover pending,
+// in-flight, and recovered writes without counting any attempt twice.
+const localActiveLeases = new Map(); // leaseId -> lease
+const possiblyPersistedLeases = new Map(); // dispatched, possibly committed
+const endedLeaseTombstones = new Map(); // pending/uncertain DELETE
 
-function memLeaseBucket(kind) {
-  if (!memLeases.has(kind)) memLeases.set(kind, new Map());
-  return memLeases.get(kind);
-}
-function sweepMemLeases(now) {
-  for (const [kind, ids] of memLeases) {
-    for (const [id, exp] of ids) if (exp <= now) ids.delete(id);
-    if (!ids.size) memLeases.delete(kind);
+function sweepLeaseTracking(now) {
+  for (const [id, lease] of localActiveLeases) {
+    if (lease.expiresAtMs <= now) {
+      localActiveLeases.delete(id);
+      pendingLeases.delete(id);
+    }
+  }
+  for (const [id, lease] of possiblyPersistedLeases) {
+    if (lease.expiresAtMs <= now) possiblyPersistedLeases.delete(id);
+  }
+  for (const [id, lease] of endedLeaseTombstones) {
+    if (lease.expiresAtMs <= now) {
+      endedLeaseTombstones.delete(id);
+      pendingLeaseDeletes.delete(id);
+    }
   }
 }
 
 export async function beginActiveLease(kind, id) {
   id = String(id);
-  if (!dbUsable()) {
-    memLeaseBucket(kind).set(id, Date.now() + activeLeaseTtlMs());
-    return;
-  }
-  // Batched: the lease is merged into the pending set (a synchronous Map
-  // update) and written with one multi-row statement per flush window.
-  pendingLeases.set(id, { id, kind, expiresAtMs: Date.now() + activeLeaseTtlMs(), ended: false });
+  const lease = { id, kind, expiresAtMs: Date.now() + activeLeaseTtlMs(), ended: false };
+  localActiveLeases.set(id, lease);
+  endedLeaseTombstones.delete(id);
+  pendingLeaseDeletes.delete(id);
+  // Keep DB-configured begins queued during a circuit outage; local
+  // visibility remains immediate and the next healthy batch can publish them.
+  if (sql) pendingLeases.set(id, lease);
 }
 
-// The caller MUST call end after its begin promise settles (see server.js's
-// chained defer). An end that lands while the begin is still pending marks it
-// ended, so the window's flush never even inserts that lease -- the DELETE
-// racing the INSERT problem disappears entirely in the batched form.
 export async function endActiveLease(kind, id) {
   id = String(id);
-  const pending = pendingLeases.get(id);
-  if (pending) {
-    pending.ended = true;
-    return;
-  }
-  if (!dbUsable()) {
-    memLeaseBucket(kind).delete(id);
-    return;
-  }
+  const local = localActiveLeases.get(id);
+  localActiveLeases.delete(id);
+  const wasPending = pendingLeases.delete(id);
+  if (!sql) return;
+  const dispatched = possiblyPersistedLeases.get(id);
+  // A begin that never left this instance cancels without any DB I/O.
+  if (wasPending && !dispatched) return;
+  const expiresAtMs = dispatched?.expiresAtMs ?? local?.expiresAtMs ??
+    endedLeaseTombstones.get(id)?.expiresAtMs ?? Date.now() + activeLeaseTtlMs();
+  // An INSERT already in flight may commit even if the client sees an error.
+  // Suppress that identity in local health reads and retry the DELETE.
+  endedLeaseTombstones.set(id, { id, kind, expiresAtMs });
   pendingLeaseDeletes.add(id);
-  // Drop any stale local-overlay entry so fail-open reads agree immediately.
-  for (const ids of memLeases.values()) ids.delete(id);
 }
 
 export async function countActiveLeases(kind) {
   const now = Date.now();
-  if (!dbUsable()) {
-    sweepMemLeases(now);
-    let n = 0;
-    for (const exp of memLeaseBucket(kind).values()) if (exp > now) n += 1;
-    return n;
-  }
+  sweepLeaseTracking(now);
+  const activeIds = [...localActiveLeases.values()].filter((lease) => lease.kind === kind).map((lease) => lease.id);
+  if (!dbUsable()) return activeIds.length;
+  // Take one consistent local snapshot before yielding. Exclude active local
+  // IDs (then add them once) and ended IDs, even if the corresponding INSERT
+  // or DELETE commits during the query. Remote instances are counted by SQL.
+  const excludedIds = [...activeIds, ...[...endedLeaseTombstones.values()].filter((lease) => lease.kind === kind).map((lease) => lease.id)];
   try {
     await ensureSchema();
-    // Opportunistic TTL eviction: expired leases are garbage, and deleting
-    // them here keeps the table at roughly the size of the real in-flight set.
     await sql`DELETE FROM gw_active_leases WHERE expires_at_ms <= ${now}`;
-    const rows = await sql`SELECT count(*)::int AS n FROM gw_active_leases WHERE kind = ${kind} AND expires_at_ms > ${now}`;
-    let n = Math.max(0, Number(rows[0]?.n) || 0);
-    // Include leases queued for insert but not yet flushed (ids are unique
-    // per attempt, so these cannot double-count rows already in the table)
-    // so a brand-new attempt is visible within the same flush window.
-    for (const l of pendingLeases.values()) {
-      if (l.kind === kind && !l.ended && l.expiresAtMs > now) n += 1;
-    }
-    return n;
+    const rows = await sql`SELECT count(*)::int AS n FROM gw_active_leases WHERE kind = ${kind} AND expires_at_ms > ${now} AND NOT (id = ANY(${excludedIds}::text[]))`;
+    return Math.max(0, Number(rows[0]?.n) || 0) + activeIds.length;
   } catch (error) {
     recordDbFailure(error);
-    sweepMemLeases(now);
-    let n = 0;
-    for (const exp of memLeaseBucket(kind).values()) if (exp > now) n += 1;
-    // A flush failure may have left the window's leases queued (they drain
-    // to the mem overlay only on the flush path) -- count the live ones.
-    for (const l of pendingLeases.values()) {
-      if (l.kind === kind && !l.ended && l.expiresAtMs > now) n += 1;
-    }
-    return n;
+    return activeIds.length;
   }
 }
 
@@ -1001,8 +1039,12 @@ function cbCacheSet(key, value) {
   }
 }
 
-export async function getCircuitBreaker(provider, model) {
+const breakerReadExpired = ({ signal, deadlineAt = Infinity } = {}) => signal?.aborted || Date.now() >= deadlineAt;
+
+export async function getCircuitBreaker(provider, model, options = {}) {
+  const { signal } = options;
   const key = cbMemKey(provider, model);
+  if (breakerReadExpired(options)) return defaultCircuitBreaker();
   // Fast path: trust a within-cooldown snapshot written by THIS instance's
   // recordBreaker* calls (see setCircuitState). This is what lets server.js
   // fire-and-forget the durable DB write on the request hot path without the
@@ -1022,11 +1064,17 @@ export async function getCircuitBreaker(provider, model) {
     return value;
   }
   try {
-    await ensureSchema();
-    const rows = await sql`
+    const query = metricsClient(signal);
+    await ensureSchema(query, signal);
+    if (breakerReadExpired(options)) return defaultCircuitBreaker();
+    const rows = await query`
       SELECT state, failures, opened_at FROM gw_circuit_breakers
       WHERE provider = ${provider || "unknown"} AND model = ${model || "unknown"}
     `;
+    if (breakerReadExpired(options)) return defaultCircuitBreaker();
+    // Prefer a local update that won while the DB read was in flight.
+    const concurrentLocal = mem.cbs.get(key);
+    if (concurrentLocal && Date.now() - (concurrentLocal.updatedAt || 0) < CB_COOLDOWN_MS) return { ...concurrentLocal };
     const raw = rows[0];
     if (!raw) {
       const value = defaultCircuitBreaker();
@@ -1043,6 +1091,8 @@ export async function getCircuitBreaker(provider, model) {
     cbCacheSet(key, value);
     return value;
   } catch (error) {
+    // A request-specific deadline is not evidence the metrics DB failed.
+    if (breakerReadExpired(options)) return defaultCircuitBreaker();
     recordDbFailure(error);
     // Fail open: an unreachable circuit-breaker store must never be
     // treated as an OPEN circuit -- that would block a perfectly healthy
@@ -1055,11 +1105,13 @@ export async function getCircuitBreaker(provider, model) {
 // isCircuitOpen deliberately never throws (see the DB health circuit
 // breaker note above) -- both of its call sites in server.js need a clean
 // boolean, and one of them is a bare `await` outside any try/catch.
-export async function isCircuitOpen(provider, model) {
-  const cb = await getCircuitBreaker(provider, model);
+export async function isCircuitOpen(provider, model, options = {}) {
+  if (breakerReadExpired(options)) return false;
+  const cb = await getCircuitBreaker(provider, model, options);
+  if (breakerReadExpired(options)) return false;
   if (cb.state === "open") {
     if (Date.now() - (cb.openedAt || 0) >= cb.cooldownMs) {
-      await setCircuitState(provider, model, "half_open", cb.failures, cb.openedAt);
+      await setCircuitState(provider, model, "half_open", cb.failures, cb.openedAt, options);
       return false; // allow a probe
     }
     return true;
@@ -1067,7 +1119,9 @@ export async function isCircuitOpen(provider, model) {
   return false;
 }
 
-async function setCircuitState(provider, model, state, failures, openedAt) {
+async function setCircuitState(provider, model, state, failures, openedAt, options = {}) {
+  const { signal } = options;
+  if (breakerReadExpired(options)) return;
   const key = cbMemKey(provider, model);
   // Update the synchronous in-instance overlay FIRST so subsequent
   // isCircuitOpen()/getCircuitBreaker() calls on this warm instance see the
@@ -1077,14 +1131,17 @@ async function setCircuitState(provider, model, state, failures, openedAt) {
   cbCacheSet(key, { state, failures, openedAt, threshold: CB_THRESHOLD, cooldownMs: CB_COOLDOWN_MS });
   if (!dbUsable()) return;
   try {
-    await ensureSchema();
-    await sql`
+    const query = metricsClient(signal);
+    await ensureSchema(query, signal);
+    if (breakerReadExpired(options)) return;
+    await query`
       INSERT INTO gw_circuit_breakers (provider, model, state, failures, opened_at)
       VALUES (${provider || "unknown"}, ${model || "unknown"}, ${state}, ${failures}, ${openedAt ?? null})
       ON CONFLICT (provider, model) DO UPDATE SET
         state = EXCLUDED.state, failures = EXCLUDED.failures, opened_at = EXCLUDED.opened_at
     `;
   } catch (error) {
+    if (breakerReadExpired(options)) return;
     recordDbFailure(error);
     // Overlay was already updated above; nothing further to do on failure.
   }
@@ -1218,45 +1275,67 @@ export async function getAllCircuitBreakers() {
 // Same fail-open discipline as everything else here: never throws, falls
 // back to a local in-memory Map on any DB error.
 
-export async function kvGet(key) {
-  const now = Date.now();
-  if (!dbUsable()) {
-    const entry = mem.kv.get(key);
-    if (!entry) return null;
-    if (entry.expiresAtMs != null && entry.expiresAtMs <= now) { mem.kv.delete(key); return null; }
-    return entry.value;
+// Cache-specific cancellation is not a database health failure. An
+// optional Gemini cache preflight must never spend the chat's remaining
+// budget waiting on a KV query or cold-start schema setup.
+function metricsClient(signal) {
+  return signal ? neon(METRICS_DATABASE_URL, { fetchOptions: { signal } }) : sql;
+}
+const MAX_LOCAL_KV_ENTRIES = 2048;
+function memKvGet(key) {
+  const entry = mem.kv.get(key);
+  if (!entry) return null;
+  if (entry.expiresAtMs != null && entry.expiresAtMs <= Date.now()) { mem.kv.delete(key); return null; }
+  return entry.value;
+}
+function memKvSet(key, entry) {
+  for (const [storedKey, stored] of mem.kv) {
+    if (stored.expiresAtMs != null && stored.expiresAtMs <= Date.now()) mem.kv.delete(storedKey);
   }
+  mem.kv.delete(key);
+  mem.kv.set(key, entry);
+  if (mem.kv.size > MAX_LOCAL_KV_ENTRIES) mem.kv.delete(mem.kv.keys().next().value);
+}
+
+export async function kvGet(key, { signal } = {}) {
+  if (signal?.aborted) return null;
+  if (!dbUsable()) return memKvGet(key);
   try {
-    await ensureSchema();
-    const rows = await sql`SELECT value, expires_at_ms FROM gw_kv WHERE key = ${key}`;
+    const query = metricsClient(signal);
+    await ensureSchema(query, signal);
+    signal?.throwIfAborted();
+    const rows = await query`SELECT value, expires_at_ms FROM gw_kv WHERE key = ${key}`;
+    if (signal?.aborted) return null;
     const raw = rows[0];
     if (!raw) return null;
-    if (raw.expires_at_ms != null && Number(raw.expires_at_ms) <= now) return null;
+    if (raw.expires_at_ms != null && Number(raw.expires_at_ms) <= Date.now()) return null;
     return raw.value;
   } catch (error) {
+    if (signal?.aborted) return null;
     recordDbFailure(error);
-    const entry = mem.kv.get(key);
-    if (!entry) return null;
-    if (entry.expiresAtMs != null && entry.expiresAtMs <= now) { mem.kv.delete(key); return null; }
-    return entry.value;
+    return memKvGet(key);
   }
 }
 
-export async function kvSet(key, value, ttlSeconds) {
+export async function kvSet(key, value, ttlSeconds, { signal } = {}) {
+  if (signal?.aborted) return;
   const expiresAtMs = ttlSeconds ? Date.now() + ttlSeconds * 1000 : null;
   if (!dbUsable()) {
-    mem.kv.set(key, { value, expiresAtMs });
+    memKvSet(key, { value, expiresAtMs });
     return;
   }
   try {
-    await ensureSchema();
-    await sql`
+    const query = metricsClient(signal);
+    await ensureSchema(query, signal);
+    signal?.throwIfAborted();
+    await query`
       INSERT INTO gw_kv (key, value, expires_at_ms) VALUES (${key}, ${value}, ${expiresAtMs})
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at_ms = EXCLUDED.expires_at_ms
     `;
   } catch (error) {
+    if (signal?.aborted) return;
     recordDbFailure(error);
-    mem.kv.set(key, { value, expiresAtMs });
+    memKvSet(key, { value, expiresAtMs });
   }
 }
 

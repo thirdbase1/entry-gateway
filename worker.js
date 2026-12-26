@@ -11,7 +11,10 @@
 // the undici connection pool, top-level model discovery + its setInterval,
 // and app.listen/SIGTERM handling. This file owns the listen + export.
 import { httpServerHandler } from "cloudflare:node";
-import app from "./server.js";
+import { waitUntil } from "cloudflare:workers";
+import app, { installCloudflareWaitUntil } from "./server.js";
+
+installCloudflareWaitUntil(waitUntil);
 
 const PORT = 8787;
 // cloudflare:node routes by port number as a key, not a real socket.
