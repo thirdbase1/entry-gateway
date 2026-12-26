@@ -1132,7 +1132,19 @@ export function normalizeMistralCacheRequest(body, route, protocol) {
   if (protocol !== "openai-chat" || !body || typeof body !== "object") return body;
   let host;
   try { host = new URL(route.upstreamBaseURL).hostname; } catch {}
-  if (route.provider?.toLowerCase() !== "mistral" && host !== "api.mistral.ai") return body;
+  const provider = route.provider?.toLowerCase();
+  // Conifer is a separate upstream contract. Production rejects the SDK's
+  // camelCase key on its Mistral-family route; native Mistral's snake_case
+  // support does not establish Conifer support. Do not invent a new field.
+  // Preserve a deliberately supplied snake_case value and unrelated fields.
+  const mistralFamily = [route.id, route.upstreamModel].some(value =>
+    typeof value === "string" && /(?:^|\/)mistral(?:[-_.]|$)/i.test(value)
+  );
+  if (provider === "conifer" && mistralFamily) {
+    const { promptCacheKey: _unsupported, ...rest } = body;
+    return rest;
+  }
+  if (provider !== "mistral" && host !== "api.mistral.ai") return body;
   const { promptCacheKey, user: _user, ...rest } = body;
   if (typeof rest.prompt_cache_key !== "string" && typeof promptCacheKey === "string" && promptCacheKey.length > 0) {
     rest.prompt_cache_key = promptCacheKey;

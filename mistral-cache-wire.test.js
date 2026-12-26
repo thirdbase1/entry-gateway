@@ -19,7 +19,8 @@ test("Mistral cache options normalize on actual gateway forwarding, preserving f
       const body = JSON.parse(raw);
       hits.push({ path: req.url, body });
       const mistral = req.url.startsWith("/mistral/");
-      if (mistral && ("promptCacheKey" in body || "user" in body)) {
+      const conifer = req.url.startsWith("/conifer/") && body.model.startsWith("mistral");
+      if ((mistral && ("promptCacheKey" in body || "user" in body)) || (conifer && "promptCacheKey" in body)) {
         res.writeHead(400, { "content-type": "application/json" });
         return res.end(JSON.stringify({ error: "extra inputs are not permitted" }));
       }
@@ -36,8 +37,10 @@ test("Mistral cache options normalize on actual gateway forwarding, preserving f
     VERCEL: "1", GATEWAY_API_KEYS: GATEWAY_KEY, METRICS_BEARER_KEY: "test-metrics-key-01234567890123",
     MODEL_DISCOVERY_JSON: "[]", REQUEST_LOG: "false", CACHE_TEST_KEY: UPSTREAM_KEY,
     MODEL_ROUTES_JSON: JSON.stringify([
-      { id: "mistral-5-0-flash", aliases: ["mistral-alias"], protocol: "openai-chat", provider: "mistral", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}/mistral`, upstreamApiKeyEnv: "CACHE_TEST_KEY", priority: 1, upstreamModel: "mistral-native" },
-      { id: "mistral-5-0-flash", aliases: ["mistral-alias"], protocol: "openai-chat", provider: "other", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}/other`, upstreamApiKeyEnv: "CACHE_TEST_KEY", priority: 2, upstreamModel: "other-model" },
+      { id: "native-mistral", aliases: ["mistral-alias"], protocol: "openai-chat", provider: "mistral", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}/mistral`, upstreamApiKeyEnv: "CACHE_TEST_KEY", priority: 1, upstreamModel: "mistral-native" },
+      { id: "native-mistral", aliases: ["mistral-alias"], protocol: "openai-chat", provider: "other", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}/other`, upstreamApiKeyEnv: "CACHE_TEST_KEY", priority: 2, upstreamModel: "other-model" },
+      { id: "mistral-5-0-flash", protocol: "openai-chat", provider: "conifer", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}/conifer`, upstreamApiKeyEnv: "CACHE_TEST_KEY", priority: 1 },
+      { id: "gpt-6-luna", protocol: "openai-chat", provider: "conifer", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}/conifer`, upstreamApiKeyEnv: "CACHE_TEST_KEY", priority: 1 },
     ]),
   });
   const { default: app, normalizeMistralCacheRequest } = await import("./server.js");
@@ -59,6 +62,14 @@ test("Mistral cache options normalize on actual gateway forwarding, preserving f
     assert.strictEqual(normalizeMistralCacheRequest(prompt, { provider: "mistral", upstreamBaseURL: "https://api.mistral.ai/v1" }, "anthropic-messages"), prompt);
     assert.strictEqual(normalizeMistralCacheRequest(prompt, { provider: "other", upstreamBaseURL: "https://api.mistral.ai.evil.invalid/v1" }, "openai-chat"), prompt);
     assert.equal(normalizeMistralCacheRequest(prompt, { provider: "other", upstreamBaseURL: "https://api.mistral.ai/v1" }, "openai-chat").prompt_cache_key, "test-conversation");
+    assert.equal((await request({ ...prompt, model: "mistral-5-0-flash" })).status, 200);
+    assert.equal(hits[4].body.promptCacheKey, undefined);
+    assert.equal(hits[4].body.prompt_cache_key, undefined);
+    assert.equal(hits[4].body.user, "test-conversation");
+    assert.equal((await request({ ...prompt, model: "mistral-5-0-flash", prompt_cache_key: "explicit" })).status, 200);
+    assert.equal(hits[5].body.prompt_cache_key, "explicit");
+    assert.equal((await request({ ...prompt, model: "gpt-6-luna" })).status, 200);
+    assert.equal(hits[6].body.promptCacheKey, "test-conversation");
     assert.equal(prompt.promptCacheKey, "test-conversation");
   } finally { close(gateway); close(upstream); }
 });
