@@ -598,6 +598,7 @@ let flushInFlight = false;
 // statement per touched (scope,name) bucket, one per touched daily row, and
 // at most one lease upsert + one lease delete statement -- all in parallel.
 async function performFlush() {
+  sweepLeaseTracking(Date.now());
   if (pendingBuckets.size === 0 && pendingDaily.size === 0 && pendingLeases.size === 0 && pendingLeaseDeletes.size === 0) return;
   if (!dbUsable()) {
     // DB health circuit is open: these events cannot reach the database
@@ -611,12 +612,10 @@ async function performFlush() {
       const [day, scope, name] = key.split("|");
       drainDailyDeltaToMem(day, scope, name, acc);
     }
-    for (const l of pendingLeases.values()) if (!l.ended) memLeaseBucket(l.kind).set(l.id, l.expiresAtMs);
-    for (const id of pendingLeaseDeletes) for (const ids of memLeases.values()) ids.delete(id);
     pendingBuckets.clear();
     pendingDaily.clear();
-    pendingLeases.clear();
-    pendingLeaseDeletes.clear();
+    // Lease mutations are idempotent and remain recoverable until their TTL.
+    // Do not drop live begins or deletes while the DB circuit is cooling down.
     return;
   }
   const buckets = [...pendingBuckets.entries()];
@@ -627,9 +626,12 @@ async function performFlush() {
   pendingDaily.clear();
   pendingLeases.clear();
   pendingLeaseDeletes.clear();
+  // Once snapshotted, an upsert may reach the DB even if its transport
+  // fails ambiguously. End must subsequently queue a real DELETE.
+  for (const lease of leaseUpserts) if (!lease.ended) possiblyPersistedLeases.set(lease.id, lease);
   try {
     await ensureSchema();
-    await Promise.all([
+    const results = await Promise.allSettled([
       ...buckets.map(([key, acc]) => {
         const [scope, name] = key.split("|");
         const stmt = buildBucketFlushStatement(scope, name, acc);
@@ -642,6 +644,17 @@ async function performFlush() {
       }),
       ...buildLeaseFlushStatements(leaseUpserts, leaseDeletes).map((stmt) => sql.query(stmt.text, stmt.params)),
     ]);
+    // A failed counter must not release flush ordering while another query
+    // is still writing an active lease; a subsequent DELETE could otherwise
+    // overtake its INSERT. Every query has its own bounded deadline.
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+    for (const id of leaseDeletes) {
+      if (!localActiveLeases.has(id)) {
+        possiblyPersistedLeases.delete(id);
+        endedLeaseTombstones.delete(id);
+      }
+    }
   } catch (error) {
     recordDbFailure(error);
     // Degrade this whole window to the in-memory fallback rather than lose
@@ -654,8 +667,19 @@ async function performFlush() {
       const [day, scope, name] = key.split("|");
       drainDailyDeltaToMem(day, scope, name, acc);
     }
-    for (const l of leaseUpserts) if (!l.ended) memLeaseBucket(l.kind).set(l.id, l.expiresAtMs);
-    for (const id of leaseDeletes) for (const ids of memLeases.values()) ids.delete(id);
+    // Unlike additive counters, retrying these ID-keyed lease mutations is
+    // safe after ambiguous transport outcomes. Never replay an ended begin
+    // or overwrite a newer pending mutation from another request.
+    const now = Date.now();
+    for (const lease of leaseUpserts) {
+      if (localActiveLeases.get(lease.id) === lease && lease.expiresAtMs > now && !pendingLeases.has(lease.id)) {
+        pendingLeases.set(lease.id, lease);
+      }
+    }
+    for (const id of leaseDeletes) {
+      const ended = endedLeaseTombstones.get(id);
+      if (ended && ended.expiresAtMs > now && !localActiveLeases.has(id)) pendingLeaseDeletes.add(id);
+    }
   }
 }
 
@@ -882,83 +906,76 @@ export async function getGauge(name) {
 // every lease instantly and report 0 active forever); read lazily so tests
 // (and operators) can tune it without a redeploy.
 const activeLeaseTtlMs = () => Math.max(1_000, Number(process.env.ACTIVE_LEASE_TTL_MS || 360_000));
-const memLeases = new Map(); // kind -> Map(id -> expiresAtMs)
+// Authoritative in-process lifecycle, independent of transport state.
+// DB rows cover other instances; local identities also cover pending,
+// in-flight, and recovered writes without counting any attempt twice.
+const localActiveLeases = new Map(); // leaseId -> lease
+const possiblyPersistedLeases = new Map(); // dispatched, possibly committed
+const endedLeaseTombstones = new Map(); // pending/uncertain DELETE
 
-function memLeaseBucket(kind) {
-  if (!memLeases.has(kind)) memLeases.set(kind, new Map());
-  return memLeases.get(kind);
-}
-function sweepMemLeases(now) {
-  for (const [kind, ids] of memLeases) {
-    for (const [id, exp] of ids) if (exp <= now) ids.delete(id);
-    if (!ids.size) memLeases.delete(kind);
+function sweepLeaseTracking(now) {
+  for (const [id, lease] of localActiveLeases) {
+    if (lease.expiresAtMs <= now) {
+      localActiveLeases.delete(id);
+      pendingLeases.delete(id);
+    }
+  }
+  for (const [id, lease] of possiblyPersistedLeases) {
+    if (lease.expiresAtMs <= now) possiblyPersistedLeases.delete(id);
+  }
+  for (const [id, lease] of endedLeaseTombstones) {
+    if (lease.expiresAtMs <= now) {
+      endedLeaseTombstones.delete(id);
+      pendingLeaseDeletes.delete(id);
+    }
   }
 }
 
 export async function beginActiveLease(kind, id) {
   id = String(id);
-  if (!dbUsable()) {
-    memLeaseBucket(kind).set(id, Date.now() + activeLeaseTtlMs());
-    return;
-  }
-  // Batched: the lease is merged into the pending set (a synchronous Map
-  // update) and written with one multi-row statement per flush window.
-  pendingLeases.set(id, { id, kind, expiresAtMs: Date.now() + activeLeaseTtlMs(), ended: false });
+  const lease = { id, kind, expiresAtMs: Date.now() + activeLeaseTtlMs(), ended: false };
+  localActiveLeases.set(id, lease);
+  endedLeaseTombstones.delete(id);
+  pendingLeaseDeletes.delete(id);
+  // Keep DB-configured begins queued during a circuit outage; local
+  // visibility remains immediate and the next healthy batch can publish them.
+  if (sql) pendingLeases.set(id, lease);
 }
 
-// The caller MUST call end after its begin promise settles (see server.js's
-// chained defer). An end that lands while the begin is still pending marks it
-// ended, so the window's flush never even inserts that lease -- the DELETE
-// racing the INSERT problem disappears entirely in the batched form.
 export async function endActiveLease(kind, id) {
   id = String(id);
-  const pending = pendingLeases.get(id);
-  if (pending) {
-    pending.ended = true;
-    return;
-  }
-  if (!dbUsable()) {
-    memLeaseBucket(kind).delete(id);
-    return;
-  }
+  const local = localActiveLeases.get(id);
+  localActiveLeases.delete(id);
+  const wasPending = pendingLeases.delete(id);
+  if (!sql) return;
+  const dispatched = possiblyPersistedLeases.get(id);
+  // A begin that never left this instance cancels without any DB I/O.
+  if (wasPending && !dispatched) return;
+  const expiresAtMs = dispatched?.expiresAtMs ?? local?.expiresAtMs ??
+    endedLeaseTombstones.get(id)?.expiresAtMs ?? Date.now() + activeLeaseTtlMs();
+  // An INSERT already in flight may commit even if the client sees an error.
+  // Suppress that identity in local health reads and retry the DELETE.
+  endedLeaseTombstones.set(id, { id, kind, expiresAtMs });
   pendingLeaseDeletes.add(id);
-  // Drop any stale local-overlay entry so fail-open reads agree immediately.
-  for (const ids of memLeases.values()) ids.delete(id);
 }
 
 export async function countActiveLeases(kind) {
   const now = Date.now();
-  if (!dbUsable()) {
-    sweepMemLeases(now);
-    let n = 0;
-    for (const exp of memLeaseBucket(kind).values()) if (exp > now) n += 1;
-    return n;
-  }
+  sweepLeaseTracking(now);
+  const activeIds = [...localActiveLeases.values()].filter((lease) => lease.kind === kind).map((lease) => lease.id);
+  if (!dbUsable()) return activeIds.length;
+  // Take one consistent local snapshot before yielding. Exclude active local
+  // IDs (then add them once) and ended IDs, even if the corresponding INSERT
+  // or DELETE commits during the query. Remote instances are counted by SQL.
+  const excludedIds = [...activeIds, ...[...endedLeaseTombstones.values()].filter((lease) => lease.kind === kind).map((lease) => lease.id)];
   try {
     await ensureSchema();
-    // Opportunistic TTL eviction: expired leases are garbage, and deleting
-    // them here keeps the table at roughly the size of the real in-flight set.
     await sql`DELETE FROM gw_active_leases WHERE expires_at_ms <= ${now}`;
-    const rows = await sql`SELECT count(*)::int AS n FROM gw_active_leases WHERE kind = ${kind} AND expires_at_ms > ${now}`;
-    let n = Math.max(0, Number(rows[0]?.n) || 0);
-    // Include leases queued for insert but not yet flushed (ids are unique
-    // per attempt, so these cannot double-count rows already in the table)
-    // so a brand-new attempt is visible within the same flush window.
-    for (const l of pendingLeases.values()) {
-      if (l.kind === kind && !l.ended && l.expiresAtMs > now) n += 1;
-    }
-    return n;
+    const rows = await sql`SELECT count(*)::int AS n FROM gw_active_leases WHERE kind = ${kind} AND expires_at_ms > ${now} AND NOT (id = ANY(${excludedIds}::text[]))`;
+    return Math.max(0, Number(rows[0]?.n) || 0) + activeIds.length;
   } catch (error) {
     recordDbFailure(error);
-    sweepMemLeases(now);
-    let n = 0;
-    for (const exp of memLeaseBucket(kind).values()) if (exp > now) n += 1;
-    // A flush failure may have left the window's leases queued (they drain
-    // to the mem overlay only on the flush path) -- count the live ones.
-    for (const l of pendingLeases.values()) {
-      if (l.kind === kind && !l.ended && l.expiresAtMs > now) n += 1;
-    }
-    return n;
+    return activeIds.length;
   }
 }
 
