@@ -44,7 +44,7 @@ test("negotiated per-lifetime overrides and context/time rates are honored, bad 
  const ordinary=resolvedCostFor({id:"gpt-6-luna",protocol:"openai-responses",upstreamBaseURL:"https://api.openai.com/v1",cost:{input:1,output:2}});
  assert.equal(ordinary.cache_read,0.1);assert.equal(ordinary.cache_write,1.25);
  const reseller=resolvedCostFor({id:"gpt-6.2-sol",upstreamModel:"other-model",protocol:"openai-responses",upstreamBaseURL:"https://reseller.example/v1",cost:{input:1,output:2}});
- assert.equal(reseller.cache_read,undefined);assert.equal(reseller.cache_write,undefined);
+ assert.equal(reseller.cache_read,1);assert.equal(reseller.cache_write,1);assert.equal(reseller.cache_write_12h,undefined);
  const nativeOpenAI={id:"public-alias",upstreamModel:"gpt-6.2-sol",protocol:"openai-responses",upstreamBaseURL:"https://api.openai.com/v1",cost:{input:1,cache_read:0.1,cache_write:1.25}};
  approx(costOf(nativeOpenAI,usage),0.01515);
  const nativeClaude={id:"public-claude",upstreamModel:"claude-sonnet-5",protocol:"anthropic-messages",upstreamBaseURL:"https://api.anthropic.com/v1",cost:{input:1,output:2,cache_read:0.1,cache_write:1.25}};

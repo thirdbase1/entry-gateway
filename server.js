@@ -958,8 +958,10 @@ const CACHE_RATE_MULTIPLIERS_BY_PREFIX = [
 // reseller label. A reseller can explicitly configure its negotiated rates.
 const NATIVE_GPT_WRITE_MODEL = /^gpt-(?:5\.6|6(?:\.\d+)?)-(?:astra|sol|terra|luna)(?:-\d{4}-\d{2}-\d{2})?$/;
 function nativeWritePricingFamily(route) {
-  let host;
-  try { host = new URL(route.upstreamBaseURL).hostname; } catch { return null; }
+  let url;
+  try { url = new URL(route.upstreamBaseURL); } catch { return null; }
+  if (url.protocol !== "https:") return null;
+  const host = url.hostname;
   const upstreamModel = route.upstreamModel || route.id || "";
   if (host === "api.openai.com" && ["openai-responses", "openai-chat"].includes(route.protocol) && NATIVE_GPT_WRITE_MODEL.test(upstreamModel)) return "openai";
   if (host === "api.anthropic.com" && route.protocol === "anthropic-messages" && upstreamModel.startsWith("claude-")) return "anthropic";
@@ -967,7 +969,9 @@ function nativeWritePricingFamily(route) {
 }
 function cacheRateMultipliersFor(route) {
   const upstreamModel = route.upstreamModel || route.id || "";
-  if (nativeWritePricingFamily(route) === "openai" && upstreamModel.startsWith("gpt-6")) {
+  const nativePricing = nativeWritePricingFamily(route);
+  if (nativePricing === "anthropic") return { cacheRead: 0.1, cacheWrite: 1.25 };
+  if (nativePricing === "openai") {
     const highReadDiscount = /^gpt-6(?:\.3-astra|\.2-(?:astra|sol)|\.1-(?:sol|terra))(?:-|$)/.test(upstreamModel);
     return { cacheRead: highReadDiscount ? 0.05 : 0.1, cacheWrite: 1.25 };
   }
@@ -976,6 +980,37 @@ function cacheRateMultipliersFor(route) {
     if (route.id && route.id.startsWith(prefix)) return multipliers;
   }
   return null;
+}
+
+// One resolver for request estimates and catalog prices. It receives
+// already-applied time/context config so inherited explicit rates are never
+// overwritten merely because a higher-context band changes input price.
+function resolvedCacheRates(route, cost) {
+  const nativePricing = nativeWritePricingFamily(route);
+  const fallback = cacheRateMultipliersFor(route);
+  const input = cost.input || 0;
+  const nativeShort = nativePricing === "openai" ? cost.cache_write_30m :
+    nativePricing === "anthropic" ? cost.cache_write_5m : undefined;
+  const rates = {
+    cache_read: cost.cache_read ?? input * (fallback?.cacheRead ?? 1),
+    // Aggregate-only usage has no lifetime information. Preserve the
+    // configured flat rate or native default; an unknown reseller uses
+    // the same input-rate estimate disclosed in its catalog.
+    cache_write: cost.cache_write ?? nativeShort ?? input * (fallback?.cacheWrite ?? 1),
+  };
+  for (const key of ["cache_write_30m", "cache_write_12h", "cache_write_5m", "cache_write_1h"]) {
+    if (cost[key] !== undefined) rates[key] = cost[key];
+  }
+  if (nativePricing === "openai") {
+    rates.cache_write_30m ??= cost.cache_write ?? input * 1.25;
+    // Extended write latency/price is documented for Responses, not Chat
+    // Completions. Never invent a reseller or unsupported protocol rate.
+    if (route.protocol === "openai-responses") rates.cache_write_12h ??= input * 2.5;
+  } else if (nativePricing === "anthropic") {
+    rates.cache_write_5m ??= cost.cache_write ?? input * 1.25;
+    rates.cache_write_1h ??= input * 2;
+  }
+  return rates;
 }
 
 // Matches cost-object keys like "context_over_200k" or "context_over_272k".
@@ -1065,25 +1100,14 @@ const costOf = (r, u, atMs) => {
   // get the original cost object back untouched (reference-equal).
   const timeApplied = applyTimeTier(r.cost, scheduleOfRoute(r), atMs).cost;
   const cost = tieredCost(timeApplied, uncachedInput + cacheRead + cacheWrite);
-  const fallbackMultipliers = cacheRateMultipliersFor(r);
-  const cacheReadRate = cost.cache_read ?? (fallbackMultipliers ? (cost.input || 0) * fallbackMultipliers.cacheRead : (cost.input || 0));
-  const cacheWriteRate = cost.cache_write ?? (fallbackMultipliers ? (cost.input || 0) * fallbackMultipliers.cacheWrite : (cost.input || 0));
+  const rates = resolvedCacheRates(r, cost);
   const writeDetails = matchingCacheWriteDetails(u.cache_write_details, cacheWrite);
-  let cacheWriteCost = cacheWrite * cacheWriteRate;
-  // Native lifetime fields specify exact billed buckets. Legacy flat
-  // cache_write config is the short-write rate; explicit TTL rates override
-  // it for negotiated providers. Ignore incomplete/inconsistent breakdowns.
-  const nativePricing = nativeWritePricingFamily(r);
-  if (writeDetails && "30m" in writeDetails && "12h" in writeDetails) {
-    const shortRate = cost.cache_write_30m ?? cost.cache_write ?? (nativePricing === "openai" ? (cost.input || 0) * 1.25 : cacheWriteRate);
-    const longRate = cost.cache_write_12h ?? (nativePricing === "openai" && r.protocol === "openai-responses" ? shortRate * 2 : cacheWriteRate);
-    cacheWriteCost = writeDetails["30m"] * shortRate + writeDetails["12h"] * longRate;
-  } else if (writeDetails && "5m" in writeDetails && "1h" in writeDetails) {
-    const shortRate = cost.cache_write_5m ?? cost.cache_write ?? (nativePricing === "anthropic" ? (cost.input || 0) * 1.25 : cacheWriteRate);
-    const longRate = cost.cache_write_1h ?? (nativePricing === "anthropic" ? shortRate * 1.6 : cacheWriteRate);
-    cacheWriteCost = writeDetails["5m"] * shortRate + writeDetails["1h"] * longRate;
-  }
-  return ((uncachedInput / 1e6) * (cost.input || 0) + (cacheRead / 1e6) * cacheReadRate + cacheWriteCost / 1e6 + ((u.output || 0) / 1e6) * (cost.output || 0)) * (r.billingMultiplier ?? 1);
+  // Explicit lifetime buckets are mutually exclusive. Never invent writes
+  // from uncached prompt tokens or combine inconsistent snapshots.
+  const cacheWriteCost = writeDetails
+    ? Object.entries(writeDetails).reduce((sum, [ttl, tokens]) => sum + tokens * (rates[`cache_write_${ttl}`] ?? rates.cache_write), 0)
+    : cacheWrite * rates.cache_write;
+  return ((uncachedInput / 1e6) * (cost.input || 0) + (cacheRead / 1e6) * rates.cache_read + cacheWriteCost / 1e6 + ((u.output || 0) / 1e6) * (cost.output || 0)) * (r.billingMultiplier ?? 1);
 };
 
 // ─── Metrics + circuit breakers ──────────────────────────────────────────────
@@ -2108,38 +2132,14 @@ function resolvedCostFor(r, atMs) {
   // estimator above re-introduces the 2026-08-19 class of bug for every
   // scheduled route (display AND real debit would use peak rates off-peak).
   const timeApplied = applyTimeTier(r.cost, scheduleOfRoute(r), atMs).cost;
-  const fallback = cacheRateMultipliersFor(r);
-  if (!fallback) {
-    // No cache fallback to bake in -- but still expose the time-applied
-    // rates (and the schedule itself, below) rather than the static base.
-    return timeApplied === r.cost ? r.cost : timeApplied;
-  }
-  const resolved = {
-    ...timeApplied,
-    cache_read: timeApplied.cache_read ?? (timeApplied.input || 0) * fallback.cacheRead,
-    cache_write: timeApplied.cache_write ?? (timeApplied.input || 0) * fallback.cacheWrite,
-  };
-  // Also resolve cache_read/cache_write inside every context_over_Nk tier
-  // object, using THAT TIER's own (possibly higher) input rate -- not the
-  // base rate -- for the fallback multiplier. Added 2026-08-19 alongside
-  // the app-side fix that made resolveCostTier() (apps/web/lib/models.ts)
-  // actually match tiers other than the hardcoded 200k one: without this,
-  // a large-context gpt-5.6 request crossing into its 272k tier would
-  // apply the tier's higher input/output rate but still get the BASE
-  // tier's cache_read rate (e.g. luna's $0.02, from 0.1x of the $0.20
-  // base input) instead of the correct $0.04 (0.1x of the tier's $0.40
-  // input) -- a smaller, second-order version of the same
-  // undiscounted-relative-to-the-right-rate class of bug.
+  const resolved = { ...timeApplied, ...resolvedCacheRates(r, timeApplied) };
+  // Context overrides inherit rates from the raw, time-applied base before
+  // fallback pricing is derived. Reuse costOf's exact precedence.
   for (const key of Object.keys(resolved)) {
     if (!CONTEXT_TIER_KEY_RE.test(key)) continue;
-    const tier = resolved[key];
-    if (!tier || (typeof tier.input !== "number" && typeof tier.output !== "number")) continue;
-    const tierInput = typeof tier.input === "number" ? tier.input : timeApplied.input || 0;
-    resolved[key] = {
-      ...tier,
-      cache_read: tier.cache_read ?? (tierInput * fallback.cacheRead),
-      cache_write: tier.cache_write ?? (tierInput * fallback.cacheWrite),
-    };
+    const tier = timeApplied[key];
+    if (!tier || typeof tier !== "object") continue;
+    resolved[key] = { ...tier, ...resolvedCacheRates(r, { ...timeApplied, ...tier }) };
   }
   return resolved;
 }
