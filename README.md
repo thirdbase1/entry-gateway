@@ -327,6 +327,8 @@ Per-request log lines include a `cache` summary (`inputTokens`, `cachedTokens`, 
 
 Successful requests log JSON with request ID, model, protocol, provider, latency, TTFT (for streams), token usage, estimated cost, and, for routes with a `pricing_schedule`, the matched time-tier name as `pricingTier` (null at base rates). Costs are per-million-token values in each route's `cost` object. Set `billingMultiplier` when a provider dashboard applies a markup such as UniModel's default 5x; it defaults to 1. Unknown usage or pricing is logged without an estimate. Streaming usage is captured when the upstream emits usage in an SSE event.
 
+Native cache-write lifetimes are retained in request-log `usage.cache_write_details` when the upstream supplies a complete, matching breakdown. The aggregate `cache_write` remains the total (do not add the detail buckets again). Configure negotiated per-million-token lifetime prices using `cost.cache_write_30m`, `cost.cache_write_12h`, `cost.cache_write_5m`, or `cost.cache_write_1h`. These also support context and time-tier overrides. The direct, recognized OpenAI/Anthropic native API routes apply their documented lifetime ratios when an explicit lifetime override is absent; other providers retain their configured flat write rate unless lifetime rates are explicitly configured. Missing or inconsistent lifetime data is not estimated. See [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching) and [Claude prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
+
 ## Run
 
 ```bash

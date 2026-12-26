@@ -30,7 +30,7 @@
 // Intl.DateTimeFormat (full ICU is default in Node >= 20), so IANA zones
 // (with DST) work without a tz database dependency.
 
-export const RATE_KEYS = ["input", "output", "cache_read", "cache_write"];
+export const RATE_KEYS = ["input", "output", "cache_read", "cache_write", "cache_write_30m", "cache_write_12h", "cache_write_5m", "cache_write_1h"];
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SCHEDULE_KEYS = new Set(["timezone", "tiers"]);

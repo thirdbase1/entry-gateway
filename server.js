@@ -834,6 +834,25 @@ const headers = (r, p) => {
   if (p === "anthropic-messages" && r.anthropicVersion) h["anthropic-version"] = r.anthropicVersion;
   return h;
 };
+// Provider-native write TTL breakdowns are mutually exclusive. Do not
+// infer writes from uncached prompt tokens. Official schemas:
+// https://developers.openai.com/api/docs/guides/prompt-caching
+// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+const reportedTokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+function cacheWriteDetailsOf(u, promptDetails) {
+  const openai = promptDetails.cache_write_tokens_details;
+  const openaiShort = reportedTokenCount(openai?.ttl_30m_tokens);
+  const openaiLong = reportedTokenCount(openai?.ttl_12h_tokens);
+  if (openaiShort !== undefined && openaiLong !== undefined) return { "30m": openaiShort, "12h": openaiLong };
+  const anthropic = u.cache_creation ?? promptDetails.cache_creation;
+  const claudeShort = reportedTokenCount(anthropic?.ephemeral_5m_input_tokens);
+  const claudeLong = reportedTokenCount(anthropic?.ephemeral_1h_input_tokens);
+  if (claudeShort !== undefined && claudeLong !== undefined) return { "5m": claudeShort, "1h": claudeLong };
+  return undefined;
+}
+const cacheWriteDetailTotal = details => details ? Object.values(details).reduce((sum, n) => sum + n, 0) : undefined;
+const matchingCacheWriteDetails = (details, total) => cacheWriteDetailTotal(details) === total ? details : undefined;
+
 const usageOf = x => {
   // Anthropic's streaming Messages API only reports cache_creation_input_tokens
   // and cache_read_input_tokens on the message_start event, and there they're
@@ -859,12 +878,15 @@ const usageOf = x => {
   // reports cache hits correctly too, not just OpenAI/Anthropic-shaped
   // ones.
   const cacheRead = u.cache_read_input_tokens ?? u.cache_read_tokens ?? u.cached_tokens ?? promptDetails.cached_tokens ?? u.cachedContentTokenCount ?? u.prompt_cache_hit_tokens ?? 0;
-  const cacheWrite = u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? u.cache_write_tokens ?? promptDetails.cache_write_tokens ?? 0;
+  const writeDetails = cacheWriteDetailsOf(u, promptDetails);
+  const cacheWrite = reportedTokenCount(u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? u.cache_write_tokens ?? promptDetails.cache_write_tokens) ?? cacheWriteDetailTotal(writeDetails) ?? 0;
+  const completeWriteDetails = matchingCacheWriteDetails(writeDetails, cacheWrite);
   return {
     input: u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? 0,
     output: u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? 0,
     cache_read: cacheRead,
     cache_write: cacheWrite,
+    ...(completeWriteDetails ? { cache_write_details: completeWriteDetails } : {}),
     reasoning: u.reasoning_tokens ?? completionDetails.reasoning_tokens ?? u.thoughtsTokenCount ?? 0
   };
 };
@@ -880,11 +902,16 @@ const usageOf = x => {
 function mergeUsage(prev, next) {
   if (!next) return prev;
   if (!prev) return next;
+  const cacheWrite = Math.max(prev.cache_write || 0, next.cache_write || 0);
+  // Later sparse usage events do not erase a complete earlier breakdown.
+  // Never combine different snapshots into invented lifetime counts.
+  const details = matchingCacheWriteDetails(next.cache_write_details, cacheWrite) ?? matchingCacheWriteDetails(prev.cache_write_details, cacheWrite);
   return {
     input: Math.max(prev.input || 0, next.input || 0),
     output: Math.max(prev.output || 0, next.output || 0),
     cache_read: Math.max(prev.cache_read || 0, next.cache_read || 0),
-    cache_write: Math.max(prev.cache_write || 0, next.cache_write || 0),
+    cache_write: cacheWrite,
+    ...(details ? { cache_write_details: details } : {}),
     reasoning: Math.max(prev.reasoning || 0, next.reasoning || 0),
   };
 }
@@ -924,9 +951,26 @@ const CACHE_RATE_MULTIPLIERS_BY_PREFIX = [
   ["gemini-", { cacheRead: 0.1, cacheWrite: 0 }],
   ["gemma-", { cacheRead: 0.1, cacheWrite: 0 }],
 ];
-function cacheRateMultipliersFor(routeId) {
+// Native list-price ratios must not be inferred from a client alias or
+// reseller label. A reseller can explicitly configure its negotiated rates.
+const NATIVE_GPT_WRITE_MODEL = /^gpt-(?:5\.6|6(?:\.\d+)?)-(?:astra|sol|terra|luna)(?:-\d{4}-\d{2}-\d{2})?$/;
+function nativeWritePricingFamily(route) {
+  let host;
+  try { host = new URL(route.upstreamBaseURL).hostname; } catch { return null; }
+  const upstreamModel = route.upstreamModel || route.id || "";
+  if (host === "api.openai.com" && ["openai-responses", "openai-chat"].includes(route.protocol) && NATIVE_GPT_WRITE_MODEL.test(upstreamModel)) return "openai";
+  if (host === "api.anthropic.com" && route.protocol === "anthropic-messages" && upstreamModel.startsWith("claude-")) return "anthropic";
+  return null;
+}
+function cacheRateMultipliersFor(route) {
+  const upstreamModel = route.upstreamModel || route.id || "";
+  if (nativeWritePricingFamily(route) === "openai" && upstreamModel.startsWith("gpt-6")) {
+    const highReadDiscount = /^gpt-6(?:\.3-astra|\.2-(?:astra|sol)|\.1-(?:sol|terra))(?:-|$)/.test(upstreamModel);
+    return { cacheRead: highReadDiscount ? 0.05 : 0.1, cacheWrite: 1.25 };
+  }
+  // Preserve existing operator-established legacy route fallbacks.
   for (const [prefix, multipliers] of CACHE_RATE_MULTIPLIERS_BY_PREFIX) {
-    if (routeId && routeId.startsWith(prefix)) return multipliers;
+    if (route.id && route.id.startsWith(prefix)) return multipliers;
   }
   return null;
 }
@@ -996,6 +1040,14 @@ function cacheBreakdownOf(r, u) {
   return { uncachedInput, cacheRead, cacheWrite };
 }
 
+function normalizedUsageOf(r, usage) {
+  if (!usage) return usage;
+  const { uncachedInput, cacheRead, cacheWrite } = cacheBreakdownOf(r, usage);
+  const { cache_write_details: details, ...base } = usage;
+  const completeDetails = matchingCacheWriteDetails(details, cacheWrite);
+  return { ...base, input: uncachedInput, cache_read: cacheRead, cache_write: cacheWrite, ...(completeDetails ? { cache_write_details: completeDetails } : {}) };
+}
+
 // costOf accepts an optional 3rd arg (the request-start timestamp) so the
 // time tier is evaluated as of REQUEST START, not response completion: a long
 // stream that crosses a peak boundary mid-flight bills at the regime the
@@ -1010,10 +1062,25 @@ const costOf = (r, u, atMs) => {
   // get the original cost object back untouched (reference-equal).
   const timeApplied = applyTimeTier(r.cost, scheduleOfRoute(r), atMs).cost;
   const cost = tieredCost(timeApplied, uncachedInput + cacheRead + cacheWrite);
-  const fallbackMultipliers = cacheRateMultipliersFor(r.id);
+  const fallbackMultipliers = cacheRateMultipliersFor(r);
   const cacheReadRate = cost.cache_read ?? (fallbackMultipliers ? (cost.input || 0) * fallbackMultipliers.cacheRead : (cost.input || 0));
   const cacheWriteRate = cost.cache_write ?? (fallbackMultipliers ? (cost.input || 0) * fallbackMultipliers.cacheWrite : (cost.input || 0));
-  return ((uncachedInput / 1e6) * (cost.input || 0) + (cacheRead / 1e6) * cacheReadRate + (cacheWrite / 1e6) * cacheWriteRate + ((u.output || 0) / 1e6) * (cost.output || 0)) * (r.billingMultiplier ?? 1);
+  const writeDetails = matchingCacheWriteDetails(u.cache_write_details, cacheWrite);
+  let cacheWriteCost = cacheWrite * cacheWriteRate;
+  // Native lifetime fields specify exact billed buckets. Legacy flat
+  // cache_write config is the short-write rate; explicit TTL rates override
+  // it for negotiated providers. Ignore incomplete/inconsistent breakdowns.
+  const nativePricing = nativeWritePricingFamily(r);
+  if (writeDetails && "30m" in writeDetails && "12h" in writeDetails) {
+    const shortRate = cost.cache_write_30m ?? cost.cache_write ?? (nativePricing === "openai" ? (cost.input || 0) * 1.25 : cacheWriteRate);
+    const longRate = cost.cache_write_12h ?? (nativePricing === "openai" && r.protocol === "openai-responses" ? shortRate * 2 : cacheWriteRate);
+    cacheWriteCost = writeDetails["30m"] * shortRate + writeDetails["12h"] * longRate;
+  } else if (writeDetails && "5m" in writeDetails && "1h" in writeDetails) {
+    const shortRate = cost.cache_write_5m ?? cost.cache_write ?? (nativePricing === "anthropic" ? (cost.input || 0) * 1.25 : cacheWriteRate);
+    const longRate = cost.cache_write_1h ?? (nativePricing === "anthropic" ? shortRate * 1.6 : cacheWriteRate);
+    cacheWriteCost = writeDetails["5m"] * shortRate + writeDetails["1h"] * longRate;
+  }
+  return ((uncachedInput / 1e6) * (cost.input || 0) + (cacheRead / 1e6) * cacheReadRate + cacheWriteCost / 1e6 + ((u.output || 0) / 1e6) * (cost.output || 0)) * (r.billingMultiplier ?? 1);
 };
 
 // ─── Metrics + circuit breakers ──────────────────────────────────────────────
@@ -1592,7 +1659,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // read time with no protocol info available, which is exactly the
     // bug that regressed DeepSeek's hit rate (89.94% -> 47.35%) when
     // cacheHitRate's formula was first generalized. See cacheBreakdownOf().
-    const normalizedUsage = usage ? { ...usage, input: cacheBreakdownOf(r, usage).uncachedInput, cache_read: cacheBreakdownOf(r, usage).cacheRead, cache_write: cacheBreakdownOf(r, usage).cacheWrite } : usage;
+    const normalizedUsage = normalizedUsageOf(r, usage);
 
     if (response.ok) defer(recordBreakerSuccess(breakerId, model));
     recordRequest(provider, model, response.status, latencyMs, ttft, normalizedUsage, estimatedCost, isFallback);
@@ -1604,7 +1671,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // twice per failed attempt and double the upstream-error metric.
     // If a provider already returned real usage before truncation, account
     // for those reported tokens even though the response itself failed.
-    const failedUsage = usage ? { ...usage, input: cacheBreakdownOf(r, usage).uncachedInput, cache_read: cacheBreakdownOf(r, usage).cacheRead, cache_write: cacheBreakdownOf(r, usage).cacheWrite } : null;
+    const failedUsage = normalizedUsageOf(r, usage) ?? null;
     const failedCost = usage ? costOf(r, usage, started) : null;
     if (upstreamAbort.reason() === "client") {
       if (e instanceof Error) e.clientDisconnected = true;
@@ -2007,7 +2074,7 @@ function resolvedCostFor(r, atMs) {
   // estimator above re-introduces the 2026-08-19 class of bug for every
   // scheduled route (display AND real debit would use peak rates off-peak).
   const timeApplied = applyTimeTier(r.cost, scheduleOfRoute(r), atMs).cost;
-  const fallback = cacheRateMultipliersFor(r.id);
+  const fallback = cacheRateMultipliersFor(r);
   if (!fallback) {
     // No cache fallback to bake in -- but still expose the time-applied
     // rates (and the schedule itself, below) rather than the static base.
