@@ -43,6 +43,11 @@ test("configured aliases route every native protocol without translating payload
     req.on("data", (c) => (body += c));
     req.on("end", () => {
       hits.push({ path: req.url, method: req.method, apiKey: req.headers["x-api-key"], body: JSON.parse(body) });
+      if (req.url.includes(":streamGenerateContent?alt=sse")) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end('data: {"candidates":[{"index":0,"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n');
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, usage: { input_tokens: 1, output_tokens: 1 } }));
     });

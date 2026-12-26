@@ -239,8 +239,11 @@ const DEFAULT_UPSTREAM_TIMEOUT_MS = positiveTimeout(process.env.UPSTREAM_TIMEOUT
 // Self-hosted routes retain their configured per-attempt limits unless an
 // operator explicitly sets a total deadline.
 const GATEWAY_REQUEST_TIMEOUT_MS = positiveTimeout(process.env.GATEWAY_REQUEST_TIMEOUT_MS, process.env.VERCEL ? 285000 : Infinity);
+function gatewayDeadlineAt(res) {
+  return (res.locals?.requestStartedAt ?? Date.now()) + GATEWAY_REQUEST_TIMEOUT_MS;
+}
 function remainingRequestTime(res) {
-  return GATEWAY_REQUEST_TIMEOUT_MS - (Date.now() - (res.locals?.requestStartedAt ?? Date.now()));
+  return gatewayDeadlineAt(res) - Date.now();
 }
 
 const parseJson = (name, fallback) => {
@@ -1310,9 +1313,11 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   defer(requestLease.then(() => scheduleWindowFlush()));
   const upstreamAbort = createUpstreamAbort({
     req, res, requestId: id, model, protocol: p, provider,
-    timeoutMs: Math.max(1, Math.min(positiveTimeout(r.timeoutMs, DEFAULT_UPSTREAM_TIMEOUT_MS), remainingRequestTime(res))),
+    timeoutMs: positiveTimeout(r.timeoutMs, DEFAULT_UPSTREAM_TIMEOUT_MS),
+    gatewayDeadlineAt: gatewayDeadlineAt(res),
   });
   try {
+    if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason;
 
     // CRITICAL: the client sends OUR public model id (e.g. "hy3", or an alias
     // such as "claude-haiku-5-5"), but the upstream provider may expose that
@@ -1435,7 +1440,8 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
 
     const contentType = (response.headers.get("content-type") || "").toLowerCase();
 
-    if (response.ok && p === "openai-chat" && outgoingBody.stream === true && !contentType.includes("text/event-stream")) {
+    const expectsSse = p === "gemini-generate" ? action === "streamGenerateContent" : outgoingBody.stream === true;
+    if (response.ok && expectsSse && !contentType.includes("text/event-stream")) {
       // HTTP200 JSON/HTML in response to an SSE request is not a successful
       // token stream. Cancel without handing an invalid response to the SDK.
       await response.body?.cancel().catch(() => {});
@@ -1450,7 +1456,12 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     } else {
       streamLease = beginActiveLease("streams", `${leaseId}:s`);
       defer(streamLease.then(() => scheduleWindowFlush()));
-      streamOutcome = createStreamOutcome(p);
+      const expectedCandidates = p === "gemini-generate" ? outgoingBody.generationConfig?.candidateCount : outgoingBody.n;
+      streamOutcome = createStreamOutcome(p, Date.now, expectedCandidates, value => {
+        // Use the same complete event for metering and outcome classification;
+        // individual data lines are not necessarily standalone JSON.
+        try { usage = mergeUsage(usage, usageOf(value)); } catch {}
+      });
       const reader = response.body.getReader();
       // Persistent decoder + carry-over buffer: an SSE "data: {...}" frame
       // (especially the final one carrying usage) can land split across two
@@ -1490,21 +1501,20 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
             try { await reader.cancel(error); } catch {}
             throw error;
           }
-          if (line.startsWith("data:") && line.slice(5).trim() !== "[DONE]")
-            try { usage = mergeUsage(usage, usageOf(JSON.parse(line.slice(5).trim()))); } catch {}
         }
         const progress = streamOutcome.snapshot();
         firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
         ttft = progress.firstProgressAt === null ? null : progress.firstProgressAt - started;
         firstVisibleMs = progress.firstVisibleAt === null ? null : progress.firstVisibleAt - started;
-        // Do not deliver a success terminal marker for a role/usage/thought-
-        // only response. If no bytes escaped, the ordinary fallback loop can
+        // Do not deliver a false success marker for a role/usage-only
+        // response or an unfinished choice in a multi-choice response. If no bytes escaped, the ordinary fallback loop can
         // safely try another candidate; otherwise the transport fails closed.
         // OpenAI-compatible APIs can send a final usage-only event AFTER
         // finish_reason=stop but BEFORE [DONE]. Read it before classifying
         // failure, so the user's actual provider-reported spend is retained.
-        if (response.ok && progress.doneMarker && streamOutcome.failure() === "upstream_stream_no_output") {
-          const error = new Error("upstream_stream_no_output");
+        const terminalFailure = response.ok && progress.doneMarker ? streamOutcome.failure() : null;
+        if (terminalFailure) {
+          const error = new Error(terminalFailure);
           error.streamOutcome = error.message;
           try { await reader.cancel(error); } catch {}
           throw error;
@@ -1528,12 +1538,12 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       if (upstreamAbort.isAborted()) {
         throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
       }
-      // Flush any trailing partial line left in the buffer after the stream ends.
+      // Preserve reported usage from a trailing event, but don't fabricate
+      // a blank delimiter from an empty buffer: a partial terminal event at
+      // EOF was never dispatched to the client's SSE parser.
       buffer += decoder.decode();
-      streamOutcome.observeLine(buffer);
+      if (buffer.length) streamOutcome.observeLine(buffer);
       streamOutcome.finish();
-      if (buffer.startsWith("data:") && buffer.slice(5).trim() !== "[DONE]")
-        try { usage = mergeUsage(usage, usageOf(JSON.parse(buffer.slice(5).trim()))); } catch {}
       const progress = streamOutcome.snapshot();
       firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
       ttft = progress.firstProgressAt === null ? null : progress.firstProgressAt - started;
@@ -1581,6 +1591,12 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       // breaker failure and no upstream error: the provider did nothing
       // wrong, and counting client aborts against it opened breakers on
       // healthy providers and polluted upstream_errors.
+      if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
+    } else if (upstreamAbort.reason() === "deadline") {
+      // The shared fallback-chain budget expired, not the provider's own
+      // allotted timeout. Keep any real usage and the attempt count, but do
+      // not trip the breaker or mark a healthy provider as an upstream error.
+      if (e instanceof Error) e.gatewayDeadlineExceeded = true;
       if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
     } else if (!e.retryable && !e.configError) {
       defer(recordBreakerFailure(breakerId, model));
@@ -1660,6 +1676,7 @@ async function handle(req, res) {
   // in the README.
   let openCircuitRejections = 0;
   let otherFailures = 0;
+  let deadlineExceeded = false;
   // STABILITY: one breaker/metrics identity per model id, regardless of how
   // many provider routes serve it. Every failure path in this handler and in
   // proxy() records against THIS key rather than the individual candidate's
@@ -1721,6 +1738,12 @@ async function handle(req, res) {
         // provider, even when no headers were sent by this attempt.
         break;
       }
+      if (e.gatewayDeadlineExceeded) {
+        deadlineExceeded = true;
+        // There is no time left to try another provider. No breaker checks
+        // (which may await a metrics read) after the shared deadline expired.
+        break;
+      }
       // proxy() owns ALL breaker/metrics recording for real upstream failures
       // (5xx/429 inline, network/stream errors in its own catch, circuit-open
       // before the try). This handler must NOT re-record them or every failure
@@ -1776,7 +1799,7 @@ async function handle(req, res) {
   defer(scheduleWindowFlush());
   if (req.aborted || (res.destroyed && !res.writableEnded)) return;
   if (!res.headersSent) {
-    if (remainingRequestTime(res) <= 0) {
+    if (deadlineExceeded || remainingRequestTime(res) <= 0) {
       res.status(504).json({ error: { type: "GatewayTimeoutError", message: "Gateway request deadline exceeded.", requestId: id, failures } });
     } else if (openCircuitRejections > 0 && otherFailures === 0) {
       // Every candidate was refused locally by its circuit breaker -- no

@@ -3,10 +3,10 @@
  * Abandoned SSE streams must stop consuming provider tokens.
  *
  * reason() distinguishes WHY the abort fired ("client" disconnect vs
- * "timeout" vs null while still connected) so proxy()'s error handler can
- * classify the failure: a timeout is the provider's fault and counts
- * against its circuit breaker + upstream-error metrics, while a client
- * disconnect is the caller's own choice and must not punish the provider.
+ * "timeout" (per-attempt) vs "deadline" (gateway-wide) vs null while still
+ * connected) so proxy() can distinguish a provider timeout from a caller
+ * disconnect or an exhausted gateway budget. Neither of the latter should
+ * penalize the provider's breaker or upstream-error metrics.
  *
  * DISCONNECT SIGNAL (fixed 2026-12-22): only `res.on("close")` with
  * `res.writableEnded === false` (and `req.on("aborted")`) count as a client
@@ -15,19 +15,22 @@
  * upstream fetch starts -- so listening on `req.close` aborted healthy
  * upstream calls ("Client disconnected" 502s under concurrent load).
  */
-export function createUpstreamAbort({ req, res, requestId, model, protocol, provider, timeoutMs = 120000 }) {
+export function createUpstreamAbort({ req, res, requestId, model, protocol, provider, timeoutMs = 120000, gatewayDeadlineAt = Infinity }) {
   const ac = new AbortController();
   let abortReason = null;
-  const timeoutId = setTimeout(
-    () => {
-      // Abort provenance is immutable: a client disconnect just before the
-      // deadline must not become a provider timeout while cleanup is pending.
-      if (ac.signal.aborted) return;
-      abortReason = "timeout";
-      ac.abort(new Error(`Upstream timeout after ${timeoutMs}ms`));
-    },
-    timeoutMs
-  );
+  let timeoutId;
+  // Decide which absolute limit binds before starting the attempt. Looking at
+  // the clock only when the timer fires would mislabel a true provider timeout
+  // if the event loop was busy until after both deadlines elapsed.
+  const startedAt = Date.now();
+  const providerDeadlineAt = startedAt + timeoutMs;
+  const gatewayBinds = gatewayDeadlineAt <= providerDeadlineAt;
+  const deadlineAt = Math.min(providerDeadlineAt, gatewayDeadlineAt);
+  const abortForLimit = () => {
+    if (ac.signal.aborted) return;
+    abortReason = gatewayBinds ? "deadline" : "timeout";
+    ac.abort(new Error(gatewayBinds ? "Gateway request deadline exceeded." : `Upstream timeout after ${timeoutMs}ms`));
+  };
   const onClientClose = () => {
     if (!ac.signal.aborted) {
       abortReason = "client";
@@ -56,6 +59,16 @@ export function createUpstreamAbort({ req, res, requestId, model, protocol, prov
   // before these listeners were attached. Check the current state afterwards
   // so a previously emitted event cannot start a fresh upstream request.
   if (req.aborted || (res.destroyed && !res.writableEnded)) onClientClose();
+  if (!ac.signal.aborted) {
+    // Node clamps overflowing delays to 1ms. Rearm long timers if a route
+    // intentionally has a very large budget instead of spuriously aborting.
+    const arm = () => {
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) abortForLimit();
+      else if (Number.isFinite(remaining)) timeoutId = setTimeout(arm, Math.min(remaining, 2_147_483_647));
+    };
+    arm();
+  }
   return {
     signal: ac.signal,
     isAborted: () => ac.signal.aborted,
