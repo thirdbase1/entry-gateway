@@ -1122,6 +1122,24 @@ export function needsSessionAffinity(provider, model, upstreamBaseURL) {
   return NEEDS_SESSION_AFFINITY_HOSTS.has(host);
 }
 
+// AI SDK's openai-compatible client forwards unknown providerOptions as
+// literal JSON keys, so Entry's `promptCacheKey` ends up camelCase on the
+// wire. Mistral's Chat API accepts `prompt_cache_key` only; schema validation
+// rejects the camelCase key (and its native schema has no `user` field).
+// Scope this adapter to the provider/host, not the public model alias: a
+// fallback to a third-party endpoint may have a different wire contract.
+export function normalizeMistralCacheRequest(body, route, protocol) {
+  if (protocol !== "openai-chat" || !body || typeof body !== "object") return body;
+  let host;
+  try { host = new URL(route.upstreamBaseURL).hostname; } catch {}
+  if (route.provider?.toLowerCase() !== "mistral" && host !== "api.mistral.ai") return body;
+  const { promptCacheKey, user: _user, ...rest } = body;
+  if (typeof rest.prompt_cache_key !== "string" && typeof promptCacheKey === "string" && promptCacheKey.length > 0) {
+    rest.prompt_cache_key = promptCacheKey;
+  }
+  return rest;
+}
+
 function derivePromptCacheKey(body) {
   try {
     const messages = Array.isArray(body?.messages) ? body.messages : [];
@@ -1248,6 +1266,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       : req.body;
   // Normalize the canonical reasoning_effort for this exact fallback route.
   outgoingBody = applyReasoningConfig(outgoingBody, r, p);
+  outgoingBody = normalizeMistralCacheRequest(outgoingBody, r, p);
 
   // DPHN's OpenAI-compatible endpoint rejects an empty `tools` array and
   // rejects `tool_choice` when no tools are present. The AI SDK can emit
