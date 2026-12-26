@@ -49,7 +49,11 @@ test("configured aliases route every native protocol without translating payload
         return;
       }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, usage: { input_tokens: 1, output_tokens: 1 } }));
+      const native = req.url === "/messages" ? { content: [{ type: "text", text: "ok" }] } :
+        req.url === "/responses" ? { output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }] } :
+        req.url.includes(":generateContent") ? { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] } :
+        { choices: [{ message: { content: "ok" }, finish_reason: "stop" }] };
+      res.end(JSON.stringify({ ok: true, ...native, usage: { input_tokens: 1, output_tokens: 1 } }));
     });
   });
   const upstreamPort = await listen(upstream);

@@ -22,6 +22,7 @@ import { evaluateSpendLimit, secondsUntilNextWatMidnight } from "./spend-guard.j
 import { getOrCreateCachedContent } from "./gemini-cache.js";
 import { createUpstreamAbort, waitForResponseDrain } from "./upstream-abort.js";
 import { createStreamOutcome, MAX_SSE_EVENT_CHARS } from "./stream-outcome.js";
+import { nonstreamFailure } from "./nonstream-outcome.js";
 import { validateStartupConfig } from "./config-validation.js";
 import { applyTimeTier, nextPricingBoundaryMs, scheduleOfRoute, tierNameOf } from "./pricing-schedule.js";
 import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js";
@@ -1449,9 +1450,30 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       error.streamOutcome = error.message;
       throw error;
     }
+    if (response.ok && expectsSse && !response.body) {
+      const error = new Error("upstream_stream_no_body");
+      error.streamOutcome = error.message;
+      throw error;
+    }
     if (!response.body || !contentType.includes("text/event-stream")) {
       const text = await response.text();
-      try { usage = usageOf(JSON.parse(text)); } catch {}
+      if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+      let parsed, parseFailure = false;
+      try { parsed = JSON.parse(text); } catch { parseFailure = true; }
+      // Preserve genuine reported usage even when the provider returned an
+      // error payload under HTTP 2xx. Do not invent usage for truncated JSON.
+      if (!parseFailure) { try { usage = usageOf(parsed); } catch {} }
+      if (response.ok) {
+        const failure = !text.trim() ? "upstream_nonstream_empty_body" : parseFailure ? "upstream_nonstream_invalid_json" : nonstreamFailure(p, parsed, outgoingBody);
+        if (failure) {
+          // The body has already been fully consumed (or is absent), and no
+          // bytes have escaped to the caller. Ordinary fallback and the
+          // existing catch can record this as one upstream/breaker failure.
+          const error = new Error(failure);
+          error.streamOutcome = failure;
+          throw error;
+        }
+      }
       res.send(text);
     } else {
       streamLease = beginActiveLease("streams", `${leaseId}:s`);

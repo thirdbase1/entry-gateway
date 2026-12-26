@@ -73,7 +73,7 @@ test("1a. credential-bearing upstream headers never reach the client", async (t)
       "set-cookie": "session=evil; Path=/",
       "www-authenticate": "Basic realm=upstream",
     });
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
   }, [{ id: "leaky-model" }]);
 
   const res = await chat(base, { model: "leaky-model", messages: [] });
@@ -86,7 +86,7 @@ test("1a. credential-bearing upstream headers never reach the client", async (t)
 test("1b. the upstream cannot forge the gateway's own request id", async (t) => {
   const base = await bootGateway(t, (_req, res) => {
     res.writeHead(200, { "Content-Type": "application/json", "x-gateway-request-id": "FORGED-BY-UPSTREAM" });
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
   }, [{ id: "forge-model" }]);
 
   const res = await chat(base, { model: "forge-model", messages: [] });
@@ -100,7 +100,7 @@ test("1b. the upstream cannot forge the gateway's own request id", async (t) => 
 test("1c. the upstream's own request id is preserved under a distinct name", async (t) => {
   const base = await bootGateway(t, (_req, res) => {
     res.writeHead(200, { "Content-Type": "application/json", "x-request-id": "req_upstream_abc123" });
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
   }, [{ id: "reqid-model" }]);
 
   const res = await chat(base, { model: "reqid-model", messages: [] });
@@ -118,7 +118,7 @@ test("1d. rate-limit and retry hints the client can act on still pass through", 
       "anthropic-ratelimit-tokens-remaining": "9001",
       "openai-version": "2026-01-01",
     });
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
   }, [{ id: "hint-model" }]);
 
   const res = await chat(base, { model: "hint-model", messages: [] });
@@ -137,7 +137,7 @@ test("1e. an unknown upstream-specific header is dropped rather than forwarded",
       "x-some-future-provider-header": "value",
       "x-internal-trace-id": "trace-123",
     });
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
   }, [{ id: "unknown-hdr-model" }]);
 
   const res = await chat(base, { model: "unknown-hdr-model", messages: [] });
@@ -155,6 +155,7 @@ test("2. cacheRatio is a real ratio, never above 1.0", async (t) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       id: "cmpl-1",
+      choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
       usage: { prompt_tokens: 1000, completion_tokens: 50, cached_tokens: 900 },
     }));
   }, [{ id: "cache-model", cost: { input: 1, output: 2, cache_read: 0.1 } }]);
@@ -182,7 +183,7 @@ test("2. cacheRatio is a real ratio, never above 1.0", async (t) => {
 test("3. every rejected request still carries a gateway request id", async (t) => {
   const base = await bootGateway(t, (_req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, choices: [{ message: { content: "ok" }, finish_reason: "stop" }] }));
   }, [{ id: "ok-model" }]);
 
   const post = (body, headers = {}) =>

@@ -40,7 +40,9 @@ function startMockUpstream(log) {
         return;
       }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ id: "x", object: "chat.completion", choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+      res.end(JSON.stringify(req.url.includes(":generateContent")
+        ? { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] }
+        : { id: "x", object: "chat.completion", choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
     });
   });
   return server;
