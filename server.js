@@ -20,7 +20,7 @@ import {
 } from "./metrics-store.js";
 import { evaluateSpendLimit, secondsUntilNextWatMidnight } from "./spend-guard.js";
 import { getOrCreateCachedContent } from "./gemini-cache.js";
-import { createUpstreamAbort } from "./upstream-abort.js";
+import { createUpstreamAbort, waitForResponseDrain } from "./upstream-abort.js";
 import { validateStartupConfig } from "./config-validation.js";
 import { applyTimeTier, nextPricingBoundaryMs, scheduleOfRoute, tierNameOf } from "./pricing-schedule.js";
 import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js";
@@ -1386,8 +1386,11 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
         if (upstreamAbort.isAborted()) {
           // Client is gone: cancel the reader so the upstream connection is
           // released immediately instead of draining the rest of the stream.
-          try { await reader.cancel("Client disconnected"); } catch {}
-          break;
+          try { await reader.cancel(upstreamAbort.signal.reason); } catch {}
+          // A stopped stream is not a successful response. Let the shared
+          // catch classify the first cause rather than reset a breaker or
+          // count an incomplete attempt as a clean completion.
+          throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
         }
         const { done, value } = await reader.read();
         if (done) break;
@@ -1404,12 +1407,16 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
         // long generations. isAborted above still cuts the loop promptly;
         // drain also resolves on close so a gone client cannot hang us.
         if (!res.write(value)) {
-          await new Promise((resolve) => {
-            const done = () => { res.off("drain", done); res.off("close", done); resolve(); };
-            res.once("drain", done);
-            res.once("close", done);
-          });
+          try {
+            await waitForResponseDrain(res, upstreamAbort.signal);
+          } catch (error) {
+            try { await reader.cancel(error); } catch {}
+            throw error;
+          }
         }
+      }
+      if (upstreamAbort.isAborted()) {
+        throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
       }
       // Flush any trailing partial line left in the buffer after the stream ends.
       if (buffer.startsWith("data:") && buffer.slice(5).trim() !== "[DONE]")
@@ -1441,6 +1448,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // unrecorded; counting retryable responses again would trip the breaker
     // twice per failed attempt and double the upstream-error metric.
     if (upstreamAbort.reason() === "client") {
+      if (e instanceof Error) e.clientDisconnected = true;
       // The CALLER hung up (abandoned request or mid-stream disconnect).
       // Record the attempt (status 0) so volume still reconciles, but no
       // breaker failure and no upstream error: the provider did nothing
@@ -1534,6 +1542,7 @@ async function handle(req, res) {
     // silently swallowed by the catch below as "just another failure" --
     // leaving the client connection half-written and never closed. Fail
     // closed instead: stop trying candidates and cleanly end the stream.
+    if (req.aborted || (res.destroyed && !res.writableEnded)) break;
     if (res.headersSent) {
       console.error(JSON.stringify({ type: "upstream_mid_stream_failure", requestId: id, model, protocol: p, failures }));
       break;
@@ -1568,6 +1577,11 @@ async function handle(req, res) {
       await proxy(req, res, r, p, model, action, id, i > 0, cbProvider, skipProxyCheck);
       return;
     } catch (e) {
+      if (e.clientDisconnected || req.aborted || (res.destroyed && !res.writableEnded)) {
+        // No caller remains to receive a fallback. Do not contact another
+        // provider, even when no headers were sent by this attempt.
+        break;
+      }
       // proxy() owns ALL breaker/metrics recording for real upstream failures
       // (5xx/429 inline, network/stream errors in its own catch, circuit-open
       // before the try). This handler must NOT re-record them or every failure
@@ -1621,6 +1635,7 @@ async function handle(req, res) {
   // requests into one flush per METRICS_FLUSH_MS window instead of a full
   // bucket write per request. See metrics-store.js's micro-batcher.
   defer(scheduleWindowFlush());
+  if (req.aborted || (res.destroyed && !res.writableEnded)) return;
   if (!res.headersSent) {
     if (openCircuitRejections > 0 && otherFailures === 0) {
       // Every candidate was refused locally by its circuit breaker -- no
