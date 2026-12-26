@@ -1207,16 +1207,24 @@ function derivePromptCacheKey(body) {
 // keeps the invocation alive until the writes settle. Outside Vercel (long-
 // lived Docker/node processes) the old fire-and-forget path is correct.
 const VERCEL_REQ_CONTEXT = Symbol.for("@vercel/request-context");
+// Workers' imported waitUntil resolves the *current* invocation by itself.
+// Inject the function (never a request's mutable ctx) from worker.js so
+// Node/Vercel builds do not import the cloudflare:workers virtual module.
+let cloudflareWaitUntil;
+export function installCloudflareWaitUntil(register) { cloudflareWaitUntil = register; }
 const defer = (p) => {
   if (!p || typeof p.catch !== "function") return;
   const guarded = p.catch(e => console.error(JSON.stringify({ type: "metrics_bg_error", error: e instanceof Error ? e.message : String(e) })));
   try {
+    if (cloudflareWaitUntil) { cloudflareWaitUntil(guarded); return; }
     const ctx = globalThis[VERCEL_REQ_CONTEXT]?.get?.();
     if (ctx && typeof ctx.waitUntil === "function") {
       ctx.waitUntil(guarded);
       return;
     }
-  } catch {}
+  } catch (error) {
+    console.error(JSON.stringify({ type: "metrics_waituntil_registration_failed", runtime: IS_WORKERS ? "cloudflare" : "node", error: error instanceof Error ? error.message : String(error) }));
+  }
 };
 
 async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, circuitPrechecked = false) {
@@ -1823,6 +1831,7 @@ app.get("/health", async (_req, res) => {
     activeRequests,
     activeStreams,
     metricsBackend: usingDb() ? "postgres" : "in-memory (single instance only)",
+    runtime: IS_WORKERS ? "cloudflare" : process.env.VERCEL ? "vercel" : "node",
     load: gatewayLoadSnapshot(),
     version: process.env.GATEWAY_VERSION || undefined,
     gitSha: process.env.GIT_SHA || process.env.VERCEL_GIT_COMMIT_SHA || undefined,

@@ -71,7 +71,9 @@ test("live request and stream leases stay active until EOF; empty completion fai
   });
   const up = await listen(upstream);
   setup([route("hold", `http://127.0.0.1:${up}/hold`), route("empty", `http://127.0.0.1:${up}/empty`), route("empty", `http://127.0.0.1:${up}/fallback`, 2)]);
-  const { default: app } = await import("./server.js?stream-health=1");
+  const { default: app, installCloudflareWaitUntil } = await import("./server.js?stream-health=1");
+  const deferred = [];
+  installCloudflareWaitUntil(promise => deferred.push(promise));
   const server = http.createServer(app);
   try {
     const port = await listen(server);
@@ -85,6 +87,8 @@ test("live request and stream leases stay active until EOF; empty completion fai
     release();
     while (!(await reader.read()).done) {}
     await wait(20);
+    await Promise.all(deferred);
+    assert.ok(deferred.length >= 4, "success registers begin/stream/breaker/end flush tasks with worker lifetime");
     const ended = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
     assert.equal(ended.activeRequests, 0);
     assert.equal(ended.activeStreams, 0);
@@ -92,6 +96,9 @@ test("live request and stream leases stay active until EOF; empty completion fai
     assert.equal(empty.status, 200); // role frame already committed headers
     await assert.rejects(empty.text()); // no success terminal / clean EOF
     assert.equal(fallbackHits, 0);
+    const successfulDeferred = deferred.length;
+    await Promise.all(deferred);
+    assert.ok(successfulDeferred >= 8, "failed stream also registers terminal metrics with waitUntil");
   } finally { release(); close(server); close(upstream); }
 });
 

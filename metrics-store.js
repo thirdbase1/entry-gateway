@@ -683,8 +683,9 @@ let windowFlushTimer = null;
 let windowFlushWaiters = [];
 let windowFlushScheduledAt = 0;
 export function scheduleWindowFlush() {
-  if (process.env.VERCEL) {
+  if (process.env.VERCEL || ON_WORKERS) {
     // Serverless: eager flush (see above). Returns the real flush promise.
+    // Workers must not share a delayed timer and its I/O across requests.
     return flushPendingWrites();
   }
   const now = Date.now();
