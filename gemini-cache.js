@@ -56,11 +56,15 @@ const MIN_TOKENS_BY_PREFIX = [
 ];
 const DEFAULT_MIN_TOKENS = 4096; // safe default for any Gemini model not in the table above
 
-// Gemma models are NOT Gemini models -- Google's caching docs only cover
-// "Gemini 2.5 and newer", Gemma is a separate open-weights family served
-// through a look-alike endpoint. Never attempt cache creation for these;
-// Google will just 400 every time and we'd pay the latency for nothing.
-const isGemmaModel = (model) => /^gemma-/.test(model);
+// Gemma is a separate model family. Gemini 4 models support implicit
+// caching only (Google's current context-caching docs). Never attempt
+// an explicit cachedContents create for those models.
+const isImplicitOnlyModel = (model) => /^gemma-|^gemini-4(?:[.-]|$)/.test(model);
+const CACHE_PREFLIGHT_MAX_MS = 15_000;
+const MAX_LOCAL_CACHE_ENTRIES = 1024;
+const isCachedContentName = (name) => typeof name === "string" && /^cachedContents\/[a-z0-9_-]+$/i.test(name);
+const isUsableEntry = (entry) => entry && isCachedContentName(entry.name) &&
+  Number.isFinite(entry.expiresAtMs) && entry.expiresAtMs > Date.now() + REFRESH_SAFETY_MARGIN_MS;
 
 function minTokensFor(model) {
   for (const [re, min] of MIN_TOKENS_BY_PREFIX) if (re.test(model)) return min;
@@ -71,9 +75,8 @@ const TTL_SECONDS = 3600; // 1 hour -- refreshed automatically well before expir
 const REFRESH_SAFETY_MARGIN_MS = 5 * 60 * 1000; // recreate 5 min before Google would expire it
 const PREFIX = "gw:gc:"; // namespaced alongside metrics-store.js's "gw:m:"
 
-// In-memory fallback (single-instance-only, same tradeoff metrics-store.js
-// accepts for its own dev fallback) -- used only when Redis isn't
-// configured, or if a Redis call itself fails.
+// Bounded single-instance fallback used when the Postgres KV is unavailable
+// or a newly-created resource's persistence did not finish in budget.
 const memCache = new Map(); // hash -> { name, expiresAtMs }
 
 // Backed by the same Postgres-backed KV as metrics-store.js (migrated off
@@ -82,23 +85,36 @@ const memCache = new Map(); // hash -> { name, expiresAtMs }
 // module keeps its own memCache as an extra fallback layer since a
 // caching miss here must NEVER break the underlying chat request -- it
 // should just fall through to sending systemInstruction unmodified.
-async function readCacheEntry(hash) {
+async function readCacheEntry(hash, signal) {
   try {
-    const raw = await kvGet(`${PREFIX}${hash}`);
-    if (raw) return JSON.parse(raw);
+    const raw = await kvGet(`${PREFIX}${hash}`, { signal });
+    if (raw) {
+      const entry = JSON.parse(raw);
+      if (isUsableEntry(entry)) return entry;
+    }
   } catch (e) {
     console.error(JSON.stringify({ type: "gemini_cache_read_error", message: e.message }));
   }
-  return memCache.get(hash) ?? null;
+  const local = memCache.get(hash);
+  if (!isUsableEntry(local)) { memCache.delete(hash); return null; }
+  return local;
 }
 
-async function writeCacheEntry(hash, entry, ttlSeconds) {
-  try {
-    await kvSet(`${PREFIX}${hash}`, JSON.stringify(entry), ttlSeconds);
-  } catch (e) {
-    console.error(JSON.stringify({ type: "gemini_cache_write_error", message: e.message }));
+async function writeCacheEntry(hash, entry, signal) {
+  if (signal.aborted || !isUsableEntry(entry)) return;
+  // Purge expired entries and bound unique credential/prompt combinations.
+  for (const [key, value] of memCache) {
+    if (!isUsableEntry(value)) memCache.delete(key);
   }
+  memCache.delete(hash);
   memCache.set(hash, entry);
+  if (memCache.size > MAX_LOCAL_CACHE_ENTRIES) memCache.delete(memCache.keys().next().value);
+  try {
+    const ttlSeconds = Math.floor((entry.expiresAtMs - Date.now()) / 1000);
+    if (ttlSeconds > 0) await kvSet(`${PREFIX}${hash}`, JSON.stringify(entry), ttlSeconds, { signal });
+  } catch (e) {
+    if (!signal.aborted) console.error(JSON.stringify({ type: "gemini_cache_write_error", message: e.message }));
+  }
 }
 
 async function sha256Hex(text) {
@@ -111,8 +127,12 @@ async function sha256Hex(text) {
  * null if caching isn't applicable/available for this call (caller must
  * fall back to sending systemInstruction as-is).
  */
-export async function getOrCreateCachedContent({ model, systemInstruction, apiKey, signal }) {
-  if (!systemInstruction || isGemmaModel(model) || signal?.aborted) return null;
+export async function getOrCreateCachedContent({ model, systemInstruction, apiKey, signal, maxWaitMs = CACHE_PREFLIGHT_MAX_MS }) {
+  if (!systemInstruction || isImplicitOnlyModel(model) || signal?.aborted || !Number.isFinite(maxWaitMs) || maxWaitMs < 1) return null;
+  // One budget covers every optional operation (DB read, create, DB write),
+  // and never extends the caller's per-attempt/shared deadline.
+  const timeout = AbortSignal.timeout(Math.min(CACHE_PREFLIGHT_MAX_MS, Math.floor(maxWaitMs)));
+  const cacheSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 
   const text = JSON.stringify(systemInstruction);
   const estimatedTokens = text.length / CHARS_PER_TOKEN_ESTIMATE;
@@ -123,16 +143,13 @@ export async function getOrCreateCachedContent({ model, systemInstruction, apiKe
   // store the credential or the digest on its own. A key rotation must not
   // reuse a stale resource from another account.
   const hash = await sha256Hex(`${await sha256Hex(apiKey)}:${model}:${text}`);
-  const now = Date.now();
+  if (cacheSignal.aborted) return null;
+  const existing = await readCacheEntry(hash, cacheSignal);
+  if (cacheSignal.aborted) return null;
+  if (isUsableEntry(existing)) return existing.name;
 
-  const existing = await readCacheEntry(hash);
-  if (existing && existing.expiresAtMs > now + REFRESH_SAFETY_MARGIN_MS) {
-    return existing.name;
-  }
-
-  if (signal?.aborted) return null;
   try {
-    const timeout = AbortSignal.timeout(15000);
+    const createStartedAt = Date.now();
     const response = await fetch("https://generativelanguage.googleapis.com/v1beta/cachedContents", {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
@@ -141,7 +158,7 @@ export async function getOrCreateCachedContent({ model, systemInstruction, apiKe
         systemInstruction,
         ttl: `${TTL_SECONDS}s`,
       }),
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: cacheSignal,
     });
     if (!response.ok) {
       const errText = await response.text().catch(() => "");
@@ -149,11 +166,19 @@ export async function getOrCreateCachedContent({ model, systemInstruction, apiKe
       return null;
     }
     const body = await response.json();
-    if (!body?.name) return null;
-    await writeCacheEntry(hash, { name: body.name, expiresAtMs: now + TTL_SECONDS * 1000 }, TTL_SECONDS);
-    return body.name;
+    if (cacheSignal.aborted || !isCachedContentName(body?.name)) return null;
+    // Google always supplies expireTime on a successful create. Use the
+    // actual provider expiration and never extend our requested TTL.
+    const providerExpiry = Date.parse(body.expireTime);
+    if (!Number.isFinite(providerExpiry)) return null;
+    const entry = { name: body.name, expiresAtMs: Math.min(providerExpiry, createStartedAt + TTL_SECONDS * 1000) };
+    if (!isUsableEntry(entry)) return null;
+    await writeCacheEntry(hash, entry, cacheSignal);
+    // A KV write timeout needn't discard a valid newly-created resource,
+    // but a caller cancellation never starts the generation attempt.
+    return signal?.aborted ? null : entry.name;
   } catch (e) {
-    console.error(JSON.stringify({ type: "gemini_cache_create_error", model, message: e.message }));
+    if (!cacheSignal.aborted) console.error(JSON.stringify({ type: "gemini_cache_create_error", model, message: e.message }));
     return null;
   }
 }

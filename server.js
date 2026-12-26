@@ -239,7 +239,10 @@ const DEFAULT_UPSTREAM_TIMEOUT_MS = positiveTimeout(process.env.UPSTREAM_TIMEOUT
 // terminal errors and persisting metrics, across the whole fallback chain.
 // Self-hosted routes retain their configured per-attempt limits unless an
 // operator explicitly sets a total deadline.
-const GATEWAY_REQUEST_TIMEOUT_MS = positiveTimeout(process.env.GATEWAY_REQUEST_TIMEOUT_MS, process.env.VERCEL ? 285000 : Infinity);
+const configuredGatewayTimeoutMs = positiveTimeout(process.env.GATEWAY_REQUEST_TIMEOUT_MS, process.env.VERCEL ? 285000 : Infinity);
+// An environment override may shorten, never exceed, this deployment's
+// configured 300s Vercel maxDuration minus its best-effort cleanup margin.
+const GATEWAY_REQUEST_TIMEOUT_MS = process.env.VERCEL ? Math.min(configuredGatewayTimeoutMs, 285000) : configuredGatewayTimeoutMs;
 function gatewayDeadlineAt(res) {
   return (res.locals?.requestStartedAt ?? Date.now()) + GATEWAY_REQUEST_TIMEOUT_MS;
 }
@@ -1452,13 +1455,16 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // The explicit cache endpoint is Google's native API, not the configured
     // gateway/reseller. Never send another provider's credential to Google.
     const upstreamOrigin = new URL(r.upstreamBaseURL);
-    if (p === "gemini-generate" && outgoingBody?.systemInstruction && upstreamOrigin.protocol === "https:" && upstreamOrigin.hostname === "generativelanguage.googleapis.com") {
+    if (p === "gemini-generate" && outgoingBody?.systemInstruction && !outgoingBody.cachedContent && upstreamOrigin.protocol === "https:" && upstreamOrigin.hostname === "generativelanguage.googleapis.com") {
       try {
         const cachedContentName = await getOrCreateCachedContent({
           model: r.upstreamModel || model,
           systemInstruction: outgoingBody.systemInstruction,
           apiKey: key,
           signal: upstreamAbort.signal,
+          // Optional caching may use at most a quarter of this attempt's
+          // remaining time, preserving the generation budget on short routes.
+          maxWaitMs: Math.floor(Math.min(remainingRequestTime(res), positiveTimeout(r.timeoutMs, DEFAULT_UPSTREAM_TIMEOUT_MS) - (Date.now() - started)) / 4),
         });
         if (cachedContentName) {
           const { systemInstruction: _drop, ...rest } = outgoingBody;
@@ -1469,6 +1475,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       }
     }
 
+    if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason;
     const response = await fetch(upstreamUrl(r, p, model, action), {
       method: "POST",
       headers: headers(r, p),

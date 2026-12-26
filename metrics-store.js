@@ -40,8 +40,9 @@ import { neon, neonConfig } from "@neondatabase/serverless";
 
 const MAX_SAMPLES = 500; // capped list length per latency/ttft series
 
+const METRICS_DATABASE_URL = process.env.GATEWAY_METRICS_DATABASE_URL;
 let sql = null;
-if (process.env.GATEWAY_METRICS_DATABASE_URL) {
+if (METRICS_DATABASE_URL) {
   // Metrics must fail open on a *stalled* DB, not merely a rejected one.
   // Give each HTTP query a fresh signal (a module-scope timeout signal
   // would expire permanently after the first query). Preserve any caller
@@ -54,7 +55,7 @@ if (process.env.GATEWAY_METRICS_DATABASE_URL) {
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
     return (originalFetch ?? globalThis.fetch)(url, { ...options, signal });
   };
-  sql = neon(process.env.GATEWAY_METRICS_DATABASE_URL);
+  sql = neon(METRICS_DATABASE_URL);
 } else {
   console.error(JSON.stringify({
     type: "metrics_store_fallback",
@@ -109,9 +110,10 @@ function dbUsable() {
 // CREATE TABLE IF NOT EXISTS is idempotent and cheap, so this is safe to
 // re-run on every cold start (memoized per warm instance) and to retry
 // again after a DB-circuit cooldown elapses.
-async function ensureSchema() {
+async function ensureSchema(query = sql, signal) {
   if (schemaEnsuredAt !== null) return;
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_metrics_buckets (
       scope TEXT NOT NULL,
       name TEXT NOT NULL,
@@ -145,7 +147,8 @@ async function ensureSchema() {
   // lat/ttft sample arrays are intentionally NOT kept per day -- they
   // are unbounded-ish per row and only matter for the live percentile
   // view, which stays on the cumulative table.
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_metrics_daily (
       day DATE NOT NULL,
       scope TEXT NOT NULL,
@@ -166,7 +169,8 @@ async function ensureSchema() {
       PRIMARY KEY (day, scope, name)
     )
   `;
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_metrics_gauges (
       name TEXT PRIMARY KEY,
       value BIGINT NOT NULL DEFAULT 0
@@ -178,14 +182,16 @@ async function ensureSchema() {
   // set. Additive 2026-10-10; the old gw_metrics_gauges rows are left
   // untouched (no destructive migration -- the counters there are simply no
   // longer read for activeRequests/activeStreams).
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_active_leases (
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
       expires_at_ms BIGINT NOT NULL
     )
   `;
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_circuit_breakers (
       provider TEXT NOT NULL,
       model TEXT NOT NULL,
@@ -200,7 +206,8 @@ async function ensureSchema() {
   // enforced in application code (expires_at_ms check on read), matching
   // how it already worked against Redis (no cron eviction needed at this
   // volume; a stale row is just a few hundred bytes).
-  await sql`
+  signal?.throwIfAborted();
+  await query`
     CREATE TABLE IF NOT EXISTS gw_kv (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
@@ -1248,45 +1255,67 @@ export async function getAllCircuitBreakers() {
 // Same fail-open discipline as everything else here: never throws, falls
 // back to a local in-memory Map on any DB error.
 
-export async function kvGet(key) {
-  const now = Date.now();
-  if (!dbUsable()) {
-    const entry = mem.kv.get(key);
-    if (!entry) return null;
-    if (entry.expiresAtMs != null && entry.expiresAtMs <= now) { mem.kv.delete(key); return null; }
-    return entry.value;
+// Cache-specific cancellation is not a database health failure. An
+// optional Gemini cache preflight must never spend the chat's remaining
+// budget waiting on a KV query or cold-start schema setup.
+function kvClient(signal) {
+  return signal ? neon(METRICS_DATABASE_URL, { fetchOptions: { signal } }) : sql;
+}
+const MAX_LOCAL_KV_ENTRIES = 2048;
+function memKvGet(key) {
+  const entry = mem.kv.get(key);
+  if (!entry) return null;
+  if (entry.expiresAtMs != null && entry.expiresAtMs <= Date.now()) { mem.kv.delete(key); return null; }
+  return entry.value;
+}
+function memKvSet(key, entry) {
+  for (const [storedKey, stored] of mem.kv) {
+    if (stored.expiresAtMs != null && stored.expiresAtMs <= Date.now()) mem.kv.delete(storedKey);
   }
+  mem.kv.delete(key);
+  mem.kv.set(key, entry);
+  if (mem.kv.size > MAX_LOCAL_KV_ENTRIES) mem.kv.delete(mem.kv.keys().next().value);
+}
+
+export async function kvGet(key, { signal } = {}) {
+  if (signal?.aborted) return null;
+  if (!dbUsable()) return memKvGet(key);
   try {
-    await ensureSchema();
-    const rows = await sql`SELECT value, expires_at_ms FROM gw_kv WHERE key = ${key}`;
+    const query = kvClient(signal);
+    await ensureSchema(query, signal);
+    signal?.throwIfAborted();
+    const rows = await query`SELECT value, expires_at_ms FROM gw_kv WHERE key = ${key}`;
+    if (signal?.aborted) return null;
     const raw = rows[0];
     if (!raw) return null;
-    if (raw.expires_at_ms != null && Number(raw.expires_at_ms) <= now) return null;
+    if (raw.expires_at_ms != null && Number(raw.expires_at_ms) <= Date.now()) return null;
     return raw.value;
   } catch (error) {
+    if (signal?.aborted) return null;
     recordDbFailure(error);
-    const entry = mem.kv.get(key);
-    if (!entry) return null;
-    if (entry.expiresAtMs != null && entry.expiresAtMs <= now) { mem.kv.delete(key); return null; }
-    return entry.value;
+    return memKvGet(key);
   }
 }
 
-export async function kvSet(key, value, ttlSeconds) {
+export async function kvSet(key, value, ttlSeconds, { signal } = {}) {
+  if (signal?.aborted) return;
   const expiresAtMs = ttlSeconds ? Date.now() + ttlSeconds * 1000 : null;
   if (!dbUsable()) {
-    mem.kv.set(key, { value, expiresAtMs });
+    memKvSet(key, { value, expiresAtMs });
     return;
   }
   try {
-    await ensureSchema();
-    await sql`
+    const query = kvClient(signal);
+    await ensureSchema(query, signal);
+    signal?.throwIfAborted();
+    await query`
       INSERT INTO gw_kv (key, value, expires_at_ms) VALUES (${key}, ${value}, ${expiresAtMs})
       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, expires_at_ms = EXCLUDED.expires_at_ms
     `;
   } catch (error) {
+    if (signal?.aborted) return;
     recordDbFailure(error);
-    mem.kv.set(key, { value, expiresAtMs });
+    memKvSet(key, { value, expiresAtMs });
   }
 }
 
