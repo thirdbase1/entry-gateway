@@ -1541,6 +1541,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
           throw error;
         }
       }
+      if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
       res.send(text);
     } else {
       streamLease = beginActiveLease("streams", `${leaseId}:s`);
@@ -1608,6 +1609,12 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
           try { await reader.cancel(error); } catch {}
           throw error;
         }
+        // Parsing a large ready chunk can itself consume the remaining budget.
+        // Do not commit the chunk after expiration while timers are waiting.
+        if (upstreamAbort.isAborted()) {
+          try { await reader.cancel(upstreamAbort.signal.reason); } catch {}
+          throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+        }
         // In-band errors are forwarded unchanged but marked failed at EOF.
 
         // Backpressure: if the client socket is saturated, wait for drain
@@ -1643,6 +1650,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
         error.streamOutcome = failure;
         throw error;
       }
+      if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
       res.end();
     }
 
@@ -1673,7 +1681,8 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // for those reported tokens even though the response itself failed.
     const failedUsage = normalizedUsageOf(r, usage) ?? null;
     const failedCost = usage ? costOf(r, usage, started) : null;
-    if (upstreamAbort.reason() === "client") {
+    const abortReason = upstreamAbort.reason();
+    if (abortReason === "client") {
       if (e instanceof Error) e.clientDisconnected = true;
       // The CALLER hung up (abandoned request or mid-stream disconnect).
       // Record the attempt (status 0) so volume still reconciles, but no
@@ -1681,7 +1690,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       // wrong, and counting client aborts against it opened breakers on
       // healthy providers and polluted upstream_errors.
       if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
-    } else if (upstreamAbort.reason() === "deadline") {
+    } else if (abortReason === "deadline") {
       // The shared fallback-chain budget expired, not the provider's own
       // allotted timeout. Keep any real usage and the attempt count, but do
       // not trip the breaker or mark a healthy provider as an upstream error.
@@ -1704,7 +1713,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     if (!res.headersSent) {
       for (const name of res.getHeaderNames()) if (forwardableResponseHeader(name) || name === "x-upstream-request-id") res.removeHeader(name);
     }
-    console.error(JSON.stringify({ type: "upstream_attempt_failed", requestId: id, model, protocol: p, provider, elapsedMs: Date.now() - started, firstByteMs, ttftMs: ttft, firstVisibleMs, abortReason: upstreamAbort.reason(), streamOutcome: e.streamOutcome ?? null, headersSent: res.headersSent }));
+    console.error(JSON.stringify({ type: "upstream_attempt_failed", requestId: id, model, protocol: p, provider, elapsedMs: Date.now() - started, firstByteMs, ttftMs: ttft, firstVisibleMs, abortReason, streamOutcome: e.streamOutcome ?? null, headersSent: res.headersSent }));
     throw e;
   } finally {
     upstreamAbort.cleanup();
@@ -1817,6 +1826,12 @@ async function handle(req, res) {
         break; // all remaining candidates share this open breaker
       }
     }
+    // Breaker lookup may itself use the remaining request budget. Do not
+    // claim an attempt or do further provider preparation after expiration.
+    if (remainingRequestTime(res) <= 0) {
+      deadlineExceeded = true;
+      break;
+    }
     try {
       const skipProxyCheck = breakerChecked && i === firstViableIndex;
       await proxy(req, res, r, p, model, action, id, i > 0, cbProvider, skipProxyCheck);
@@ -1861,12 +1876,24 @@ async function handle(req, res) {
           // another candidate. Preserves the exact threshold semantics:
           // the attempt that reaches CB_THRESHOLD is the last upstream call.
           if (available.length > 1 && i + 1 < available.length) {
+            // The provider timeout may have been the first cause even if the
+            // gateway budget expired before this catch got CPU time. Preserve
+            // the real failure accounting above, but never spend the remaining
+            // chain budget probing breaker state or starting another attempt.
             for (let spin = 0; spin < 5; spin += 1) {
               await Promise.resolve();
+              if (remainingRequestTime(res) <= 0) {
+                deadlineExceeded = true;
+                break;
+              }
               if (await isCircuitOpen(cbProvider, model)) {
                 openCircuitRejections += available.length - (i + 1);
                 break;
               }
+            }
+            if (deadlineExceeded || remainingRequestTime(res) <= 0) {
+              deadlineExceeded = true;
+              break;
             }
             if (openCircuitRejections > 0 && otherFailures > 0) {
               // Chain just tripped mid-request: remaining candidates would

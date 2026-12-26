@@ -19,6 +19,7 @@ export function createUpstreamAbort({ req, res, requestId, model, protocol, prov
   const ac = new AbortController();
   let abortReason = null;
   let timeoutId;
+  let cleanedUp = false;
   // Decide which absolute limit binds before starting the attempt. Looking at
   // the clock only when the timer fires would mislabel a true provider timeout
   // if the event loop was busy until after both deadlines elapsed.
@@ -28,6 +29,7 @@ export function createUpstreamAbort({ req, res, requestId, model, protocol, prov
   const deadlineAt = Math.min(providerDeadlineAt, gatewayDeadlineAt);
   const abortForLimit = () => {
     if (ac.signal.aborted) return;
+    clearTimeout(timeoutId);
     abortReason = gatewayBinds ? "deadline" : "timeout";
     ac.abort(new Error(gatewayBinds ? "Gateway request deadline exceeded." : `Upstream timeout after ${timeoutMs}ms`));
   };
@@ -69,11 +71,25 @@ export function createUpstreamAbort({ req, res, requestId, model, protocol, prov
     };
     arm();
   }
+  // A timer callback is not a hard wall-clock guarantee: synchronous JSON
+  // validation or ready microtasks may run after the absolute deadline but
+  // before the timers phase. Every existing pre-send/pre-read check must
+  // enforce the same bound immediately. Keep the earlier binding limit as
+  // the first cause; exhausting the total budget later is a separate retry
+  // gate, not a reason to rewrite a genuine upstream timeout as a deadline.
+  const checkAborted = () => {
+    if (!cleanedUp && !ac.signal.aborted) {
+      if (req.aborted || (res.destroyed && !res.writableEnded)) onClientClose();
+      else if (Date.now() >= deadlineAt) abortForLimit();
+    }
+    return ac.signal.aborted;
+  };
   return {
     signal: ac.signal,
-    isAborted: () => ac.signal.aborted,
-    reason: () => abortReason,
+    isAborted: checkAborted,
+    reason: () => { checkAborted(); return abortReason; },
     cleanup() {
+      cleanedUp = true;
       clearTimeout(timeoutId);
       req.off("aborted", onReqAborted);
       res.off("close", onResClose);
