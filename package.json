@@ -22,5 +22,9 @@
   },
   "devDependencies": {
     "wrangler": "^4.176.1"
+  },
+  "overrides": {
+    "body-parser": "~1.20.9",
+    "qs": "~6.16.1"
   }
 }
