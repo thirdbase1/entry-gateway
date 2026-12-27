@@ -7,7 +7,7 @@ import { neonConfig } from "@neondatabase/serverless";
 import {
   IMAGE_PROTOCOL, parseImageRoutes, imageRouteProblem, imageCatalogEntry,
   parseImageRequest, imageUpstreamRequest, usdToMicros, normalizeImageResponse,
-  readLimitedImageResponse, validPngBase64, coniferEvidence, imageQuoteVersion, resolveImageQuote, coniferPreflightRefusal,
+  readLimitedImageResponse, validPngBase64, coniferEvidence, imageQuoteVersion, resolveImageQuote, coniferPreflightRefusal, parseStrictRefusalJson,
 } from "./image-routes.js";
 import { operationHash } from "./image-operation-store.js";
 
@@ -246,6 +246,35 @@ test("only canonical complete Conifer pre-dispatch evidence proves known zero", 
   const proof = await coniferPreflightRefusal(typedPreflightResponse(), PREFLIGHT, quote, () => false);
   assert.deepEqual(proof, { requestId: PROVIDER_ID, costNano: 0, code: "no_eligible_model" });
   assert.ok(await coniferPreflightRefusal(typedPreflightResponse(providerError, { "x-conifer-cost-nanousd": "0", "x-request-id": PROVIDER_ID }), PREFLIGHT, quote, () => false));
+  const raw = body => new Response(body, { status: 422, headers: {
+    "content-type": "application/json", "x-conifer-request-id": PROVIDER_ID,
+  } });
+  const validRaw = JSON.stringify(providerError);
+  const duplicateBodies = [
+    validRaw.replace('"code":', '"code":"model_failed","code":'),
+    validRaw.replace('"type":', '"type":"server_error","type":'),
+    validRaw.replace('"request_id":', '"request_id":"different","request_id":'),
+    validRaw.replace('"code":', '"c\\u006fde":"model_failed","code":'),
+    validRaw.replace('"error":', '"error":{"code":"model_failed"},"error":'),
+    validRaw.slice(0,-1) + ',"usage":{"cost":1},"usage":{"cost":0}}',
+    validRaw.slice(0,-1) + ',"model":"wrong","model":"fixture-img"}',
+  ];
+  for (const body of duplicateBodies) {
+    assert.throws(() => parseStrictRefusalJson(Buffer.from(body)));
+    assert.equal(await coniferPreflightRefusal(raw(body), PREFLIGHT, quote, () => false), null);
+  }
+  for (const body of [
+    '{"nested":[{"x":1,"x":2}]}',
+    '{"nested":{"__proto__":{"polluted":true}}}',
+    '{"constructor":1}', '{"prototype":1}', '{"a":1,"\\u0061":2}',
+    "[".repeat(65) + "0" + "]".repeat(65),
+    '{"a":1,}', '{"a":01}', '{"a":true} trailing',
+  ]) assert.throws(() => parseStrictRefusalJson(Buffer.from(body)));
+  const quotedMessage = { error: { ...providerError.error, message: 'quoted "code": "model_failed", \n nested {"x":1,"x":2} text' } };
+  assert.deepEqual(parseStrictRefusalJson(Buffer.from(JSON.stringify(quotedMessage))), quotedMessage);
+  assert.ok(await coniferPreflightRefusal(raw(JSON.stringify(quotedMessage)), PREFLIGHT, quote, () => false));
+  assert.deepEqual(parseStrictRefusalJson(Buffer.from('{"a":[{"x":1},{"x":2}],"b":null}')), { a: [{x:1},{x:2}], b:null });
+  assert.throws(() => parseStrictRefusalJson(Buffer.from([0xc3, 0x28])));
   const negatives = [
     typedPreflightResponse({ error: { ...providerError.error, code: "upstream_error" } }),
     typedPreflightResponse({ error: { ...providerError.error, type: "billing_error" } }),
@@ -356,6 +385,9 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     const body = JSON.parse(init.body);
     sent.push(body); sentHeaders.push(init.headers);
     if (upstreamMode === "typed-refusal") return typedPreflightResponse();
+    if (upstreamMode === "duplicate-refusal") return new Response(
+      JSON.stringify(providerError).replace('"code":', '"code":"model_failed","code":'),
+      {status:422,headers:{"content-type":"application/json","x-conifer-request-id":PROVIDER_ID}});
     if (upstreamMode === "generic422") return typedPreflightResponse({ error: { ...providerError.error, code: "upstream_error" } });
     if (upstreamMode === "preflight-fixture") {
       // Synthetic meter, not an actual tokenizer/Conifer preflight formula:
@@ -594,7 +626,13 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     databaseMode = "ok";
     assert.equal((await statusLookup(statusBody, operationId(20))).status, 409, "unpersisted proof cannot release");
     assert.equal((await post(preflightBody, operationId(20))).status, 409);
-    assert.equal(upstreamCalls, 18, "no lookup or duplicate may dispatch an image");
+    upstreamMode = "duplicate-refusal";
+    const duplicateProof = await post(preflightBody, operationId(21));
+    assert.equal(duplicateProof.status, 502);
+    assert.equal((await duplicateProof.json()).receipt, undefined);
+    assert.equal((await statusLookup(statusBody, operationId(21))).status, 409);
+    assert.equal((await post(preflightBody, operationId(21))).status, 409);
+    assert.equal(upstreamCalls, 19, "no lookup or duplicate may dispatch an image");
 
     const { getMetricsSnapshot } = await import("./metrics-store.js");
     const metrics = await getMetricsSnapshot(["fixture","conifer"], [CONFIG.id, CONIFER.id]);
@@ -605,7 +643,7 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     assert.equal(metrics.byModel[CONFIG.id].requests5xx, 2);
     if (pg) {
       const result = await pg.query("SELECT state, count(*)::int AS count FROM gw_image_operations GROUP BY state ORDER BY state");
-      assert.equal(result.rows.reduce((n, row) => n + row.count, 0), 19);
+      assert.equal(result.rows.reduce((n, row) => n + row.count, 0), 20);
       const selected = await pg.query("SELECT image_size, image_quality, quote_version, tariff_microusd::int AS tariff, provider_budget_microusd::int AS budget, provider_budget_basis FROM gw_image_operations WHERE operation_hash = $1", [operationHash(operationId(11))]);
       assert.deepEqual(selected.rows, [{ image_size: "1x1", image_quality: "high", quote_version: matrixVersion, tariff: 50000, budget: 50000, provider_budget_basis: "cap" }]);
       const settledRefusals = await pg.query("SELECT state,provider_refusal_code,provider_cost_nanousd::int AS cost, quote_version FROM gw_image_operations WHERE state='provider_refused_before_dispatch'");

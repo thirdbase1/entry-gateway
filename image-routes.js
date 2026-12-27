@@ -290,7 +290,66 @@ export function imageUpstreamRequest(route, request, secret, quote = resolveImag
 // Read bounded bytes even for chunked responses. Never fetch URL-only images,
 // follow redirects, copy provider response headers/errors, or parse unbounded
 // JSON. The base64/PNG validation is independent of provider usage fields.
-export async function readLimitedImageResponse(response, aborted, maxBytes = MAX_RESPONSE_BYTES) {
+// Affirmative financial evidence cannot use JSON.parse's last-key-wins
+// semantics. Scan actual JSON grammar, decode keys with JSON.parse (including
+// escapes), reject duplicate/unsafe keys at every object level, then parse.
+// The refusal stream is already bounded to 64 KiB; depth is bounded too.
+export function parseStrictRefusalJson(bytes) {
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  let at = 0;
+  const fail = () => { throw new Error("invalid_refusal_json"); };
+  const white = () => { while (/[\x20\t\r\n]/.test(text[at] || "")) at++; };
+  const string = () => {
+    if (text[at] !== '"') fail();
+    const start = at++;
+    while (at < text.length) {
+      if (text[at] === '"') { at++; return JSON.parse(text.slice(start, at)); }
+      if (text[at] === "\\") at++;
+      at++;
+    }
+    fail();
+  };
+  const value = depth => {
+    if (depth > 64) fail();
+    white();
+    if (text[at] === "{") {
+      at++; white();
+      const seen = new Set();
+      if (text[at] === "}") { at++; return; }
+      while (true) {
+        white();
+        const key = string();
+        if (seen.has(key) || ["__proto__", "constructor", "prototype"].includes(key)) fail();
+        seen.add(key);
+        white(); if (text[at++] !== ":") fail();
+        value(depth + 1); white();
+        const separator = text[at++];
+        if (separator === "}") return;
+        if (separator !== ",") fail();
+      }
+    }
+    if (text[at] === "[") {
+      at++; white();
+      if (text[at] === "]") { at++; return; }
+      while (true) {
+        value(depth + 1); white();
+        const separator = text[at++];
+        if (separator === "]") return;
+        if (separator !== ",") fail();
+      }
+    }
+    if (text[at] === '"') { string(); return; }
+    const primitive = /(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y;
+    primitive.lastIndex = at;
+    if (!primitive.exec(text)) fail();
+    at = primitive.lastIndex;
+  };
+  value(0); white();
+  if (at !== text.length) fail();
+  return JSON.parse(text);
+}
+
+export async function readLimitedImageResponse(response, aborted, maxBytes = MAX_RESPONSE_BYTES, strict = false) {
   const declared = response.headers.get("content-length");
   const body = response.body;
   if (!body) throw new Error("empty_response");
@@ -312,7 +371,8 @@ export async function readLimitedImageResponse(response, aborted, maxBytes = MAX
       chunks.push(value);
     } while (true);
     if (aborted()) throw new Error("aborted");
-    return JSON.parse(Buffer.concat(chunks, length).toString("utf8"));
+    const bytes = Buffer.concat(chunks, length);
+    return strict ? parseStrictRefusalJson(bytes) : JSON.parse(bytes.toString("utf8"));
   } finally {
     if (!complete) void reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -439,7 +499,7 @@ export async function coniferPreflightRefusal(response, route, quote, aborted) {
   const requestedModel = header("x-conifer-requested-model");
   if (requestedModel !== null && requestedModel !== route.upstreamModel) return null;
   let body;
-  try { body = await readLimitedImageResponse(response, aborted, MAX_PREFLIGHT_ERROR_BYTES); }
+  try { body = await readLimitedImageResponse(response, aborted, MAX_PREFLIGHT_ERROR_BYTES, true); }
   catch { return null; }
   // Unknown envelope shapes are uncertain, not zero. Never persist/copy the
   // provider's message, quote figures, details or raw JSON.
