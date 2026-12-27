@@ -6,7 +6,7 @@ RUN apk add --no-cache tini
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
-COPY server.js metrics-store.js gemini-cache.js config-validation.js upstream-abort.js spend-guard.js reasoning.js pricing-schedule.js ./
+COPY server.js metrics-store.js gemini-cache.js config-validation.js upstream-abort.js spend-guard.js reasoning.js pricing-schedule.js stream-outcome.js nonstream-outcome.js image-routes.js image-operation-store.js ./
 COPY api ./api
 ENV NODE_ENV=production PORT=8787
 EXPOSE 8787
