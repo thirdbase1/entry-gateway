@@ -2099,7 +2099,9 @@ async function handleImageGeneration(req, res) {
     dispatched = true;
     const response = await fetch(upstream.url, {
       method: "POST", headers: upstream.headers, body: JSON.stringify(upstream.body),
-      signal: abort.signal, redirect: "error",
+      // "manual" is portable to workerd without an extra compatibility
+      // flag; every non-2xx (including redirect) is rejected below.
+      signal: abort.signal, redirect: "manual",
     });
     status = response.status;
     evidence = coniferEvidence(response, route);

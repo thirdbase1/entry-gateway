@@ -200,11 +200,12 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     const target = String(url);
     assert.ok(target === "https://image-provider.invalid/v1/images/generations" || target === "https://gateway-api.conifer.build/v1/images/generations", `Unexpected outbound ${target}`);
     upstreamCalls++;
-    assert.equal(init.redirect, "error");
+    assert.equal(init.redirect, "manual");
     assert.ok(init.signal instanceof AbortSignal);
     assert.equal(init.headers.Authorization, "Bearer fake-upstream-key");
     const body = JSON.parse(init.body);
     sent.push(body);
+    if (upstreamMode === "redirect") return new Response(null, { status: 302, headers: { location: "https://attacker.invalid/redirect" } });
     if (upstreamMode === "status") return new Response("Missing API key very-private-secret", { status: 503 });
     if (upstreamMode === "url") return Response.json({ data: [{ url: "https://attacker.invalid/image" }] });
     if (upstreamMode === "oversized") return new Response("x", { headers: { "content-length": String(9 * 1024 * 1024) } });
@@ -227,6 +228,7 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     IMAGE_MODEL_ROUTES_JSON: JSON.stringify([
       CONFIG, CONIFER,
       { ...CONFIG, id: "alt-image", upstreamBaseURL: "https://image-provider.invalid/v1" },
+      { ...CONFIG, id: "redirect-image" },
       { ...CONFIG, id: "disabled-image", enabled: false },
       { ...CONFIG, id: "missing-provider-key", upstreamApiKeyEnv: "UNCONFIGURED_KEY" },
       { ...CONFIG, id: "collision" },
@@ -318,6 +320,10 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     const conifer = await post({ ...request, model: "conifer-fixture", size: "2x1" }, operationId(9));
     assert.equal(conifer.status, 200);
     assert.deepEqual((await conifer.json()).usage, { images: 1, cost_usd: .01992 });
+    upstreamMode = "redirect";
+    assert.equal((await post({ ...request, model: "redirect-image" }, operationId(10))).status, 502);
+    assert.equal((await post({ ...request, model: "redirect-image" }, operationId(10))).status, 409);
+    assert.equal(upstreamCalls, 8, "redirect response must never lead to another request");
     const { getMetricsSnapshot } = await import("./metrics-store.js");
     const metrics = await getMetricsSnapshot(["fixture","conifer"], [CONFIG.id, CONIFER.id]);
     assert.equal(metrics.byModel[CONIFER.id].estimatedSpend, .062);
@@ -327,7 +333,7 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     assert.equal(metrics.byModel[CONFIG.id].requests5xx, 2);
     if (pg) {
       const result = await pg.query("SELECT state, count(*)::int AS count FROM gw_image_operations GROUP BY state ORDER BY state");
-      assert.equal(result.rows.reduce((n, row) => n + row.count, 0), 8);
+      assert.equal(result.rows.reduce((n, row) => n + row.count, 0), 9);
     }
   } finally {
     // Permit deferred SQL promise completion before restoring network stubs.
