@@ -451,3 +451,11 @@ unchanged.
   put NAME` / dashboard), the same names the gateway already reads from env
   (`GATEWAY_API_KEYS`, `METRICS_BEARER_KEY`, the `EXTRA_MODEL_ROUTES_JSON_*`
   slots, provider keys, ...).
+
+### Image generation (explicit opt-in)
+
+See [Image generation](docs/IMAGE-GENERATION.md) for the separate image
+catalog, durable no-replay operation fence, fixed per-image customer tariffs
+and provider cost controls. The ready-to-configure, **disabled by default**
+[Conifer GPT Image 2.6 Flare and Sunburst JSON](providers/conifer-images.json)
+belongs in `IMAGE_MODEL_ROUTES_JSON`, not a token model route slot.

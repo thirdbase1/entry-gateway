@@ -1,5 +1,5 @@
 import express from "express";
-import { createHash, timingSafeEqual } from "crypto";
+import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import {
   recordRequest,
@@ -26,6 +26,13 @@ import { nonstreamFailure } from "./nonstream-outcome.js";
 import { validateStartupConfig } from "./config-validation.js";
 import { applyTimeTier, nextPricingBoundaryMs, scheduleOfRoute, tierNameOf } from "./pricing-schedule.js";
 import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js";
+import {
+  IMAGE_PROTOCOL, parseImageRoutes, imageCatalogEntry, parseImageRequest,
+  imageUpstreamRequest, readLimitedImageResponse, normalizeImageResponse,
+  usdToMicros, coniferEvidence,
+} from "./image-routes.js";
+import { imageStoreConfigured, claimImageOperation, settleImageOperation } from "./image-operation-store.js";
+
 
 // Cloudflare Workers detection: on Workers the Node http server is provided
 // by cloudflare:node's httpServerHandler (see worker.js), process.env is
@@ -91,6 +98,11 @@ app.use((req, res, next) => {
   res.locals.requestId = id;
   res.locals.requestStartedAt = Date.now();
   res.setHeader("x-gateway-request-id", id);
+  // Private, paid binary output and all its errors must never be cached.
+  if (String(req.path || "").replace(/\/+$/, "").toLowerCase() === "/v1/images/generations") {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Should-Retry", "false");
+  }
   next();
 });
 
@@ -99,6 +111,8 @@ app.use((req, res, next) => {
 // dependency-free parser there with the same contract (JSON object/array,
 // text/* as string, 25mb cap, 400 on malformed JSON). Node keeps express.json.
 const WORKERS_BODY_LIMIT = 25 * 1024 * 1024;
+const IMAGE_BODY_LIMIT = 32 * 1024;
+const isImagePath = req => String(req.path || "").replace(/\/+$/, "").toLowerCase() === "/v1/images/generations";
 function workersBodyParser() {
   return (req, res, next) => {
     if (req.method === "GET" || req.method === "HEAD") return next();
@@ -106,6 +120,7 @@ function workersBodyParser() {
     const isJson = ct.includes("json") || ct === "";
     const isText = ct.startsWith("text/");
     const chunks = [];
+    const bodyLimit = isImagePath(req) ? IMAGE_BODY_LIMIT : WORKERS_BODY_LIMIT;
     let size = 0;
     let done = false;
     const fail = (err) => { if (done) return; done = true; err.status = err.status || 400; next(err); };
@@ -113,7 +128,7 @@ function workersBodyParser() {
       if (done) return;
       const buf = typeof c === "string" ? Buffer.from(c) : c;
       size += buf.length;
-      if (size > WORKERS_BODY_LIMIT) { const e = new Error("too large"); e.type = "entity.too.large"; return fail(e); }
+      if (size > bodyLimit) { const e = new Error("too large"); e.type = "entity.too.large"; return fail(e); }
       chunks.push(buf);
     });
     req.on("error", (e) => fail(e));
@@ -137,11 +152,15 @@ function workersBodyParser() {
 if (IS_WORKERS) {
   app.use(workersBodyParser());
 } else {
-  app.use(express.json({ limit: "25mb" }));
+  const normalJson = express.json({ limit: "25mb" });
+  const imageJson = express.json({ limit: IMAGE_BODY_LIMIT });
+  app.use((req, res, next) => (isImagePath(req) ? imageJson : normalJson)(req, res, next));
   // Accept direct natural-language prompts as well as JSON. JSON clients keep
   // the existing OpenAI/Anthropic/Gemini shapes; text/plain is normalized in
   // handle() after the protocol and requested model are known.
-  app.use(express.text({ type: ["text/plain", "text/*"], limit: "25mb" }));
+  const normalText = express.text({ type: ["text/plain", "text/*"], limit: "25mb" });
+  const imageText = express.text({ type: ["text/plain", "text/*"], limit: IMAGE_BODY_LIMIT });
+  app.use((req, res, next) => (isImagePath(req) ? imageText : normalText)(req, res, next));
 }
 
 // CORS: the settings/gateway dashboard on entry-agents.vercel.app calls
@@ -437,9 +456,28 @@ const routes = ttlCache(() => {
   // fallback entry silently replaced the primary instead of coexisting
   // as a second candidates() entry, so handle()'s priority-ordered
   // fallback loop never actually got two routes to try.
-  for (const r of [...configured(), ...discovered]) m.set(`${r.id}|${r.protocol}|${r.upstreamBaseURL}|${r.upstreamModel || r.id}|${r.upstreamApiKeyEnv || ""}`, r);
+  for (const r of [...configured(), ...discovered].filter(route => route.protocol !== IMAGE_PROTOCOL)) m.set(`${r.id}|${r.protocol}|${r.upstreamBaseURL}|${r.upstreamModel || r.id}|${r.upstreamApiKeyEnv || ""}`, r);
   return [...m.values()];
 });
+
+// Images never enter token-priced discovery or fallback routing. Dedicated
+// explicit configuration and activation; unavailable providers are hidden.
+const configuredImageRoutes = ttlCache(() => parseImageRoutes(process.env.IMAGE_MODEL_ROUTES_JSON, (reason, index) => {
+  console.error(JSON.stringify({ type: "image_config_invalid", index, reason }));
+}));
+const enabledImageRoutes = (textRoutes = routes()) => {
+  if (process.env.GATEWAY_IMAGE_GENERATION_ENABLED !== "1" || !imageStoreConfigured()) return [];
+  const textIds = new Set(textRoutes.flatMap(route => [route.id, ...aliasStrings(route.aliases)]));
+  return configuredImageRoutes().filter(route =>
+    route.enabled === true && !textIds.has(route.id) &&
+    typeof process.env[route.upstreamApiKeyEnv] === "string" &&
+    process.env[route.upstreamApiKeyEnv].trim() && imageUpstreamAllowed(route)
+  );
+};
+const allOperationalRoutes = () => {
+  const textRoutes = routes();
+  return [...textRoutes, ...enabledImageRoutes(textRoutes)];
+};
 
 // Candidate index: routes() scans + sorts on EVERY request (bodySizeGuard,
 // handle()). Build a `${id}|${protocol}` -> priority-sorted enabled-route
@@ -818,6 +856,14 @@ export function upstreamHostAllowed(baseURL) {
   }
 }
 
+// Generic image providers require an explicit host allowlist. The Conifer
+// profile additionally pins exact HTTPS origin/path in its config validator.
+// As for token routes, this operator-maintained allowlist is the trust boundary;
+// no request field can select an upstream host and redirects are rejected.
+function imageUpstreamAllowed(route) {
+  if (route.image_provider_profile !== "conifer" && !upstreamHostAllowlist().size) return false;
+  return upstreamHostAllowed(route.upstreamBaseURL);
+}
 const upstreamUrl = (r, p, model, action) => {
   const base = r.upstreamBaseURL.replace(/\/$/, "");
   // Never put a client-facing id (especially an alias) in the upstream URL:
@@ -1991,6 +2037,141 @@ async function handle(req, res) {
   }
 }
 
+// Customer-safe image errors; no raw provider details or automatic retries.
+function imageError(res, status, code, message) {
+  if (res.headersSent || res.destroyed) return;
+  res.setHeader("X-Should-Retry", "false");
+  res.status(status).json({ error: {
+    type: "ImageGenerationError", code, message, requestId: res.locals.requestId,
+  } });
+}
+function imageAuth(req, res, next) {
+  if (!keyHashes().size) return imageError(res, 503, "image_unavailable", "Image generation is currently unavailable.");
+  return auth(req, res, next);
+}
+const imageUnavailable = res => imageError(res, 503, "image_unavailable", "Image generation is currently unavailable.");
+const imageFailed = res => imageError(res, 502, "image_generation_failed", "Image generation could not be completed.");
+
+async function handleImageGeneration(req, res) {
+  const request = parseImageRequest(req.body, req.get("Idempotency-Key"));
+  if (!request) return imageError(res, 400, "invalid_image_request", "Invalid image generation request.");
+  const route = enabledImageRoutes().find(route => route.id === request.model);
+  if (!route) return imageUnavailable(res);
+  const tariffMicros = usdToMicros(route.cost.image);
+  if (tariffMicros === null) return imageUnavailable(res);
+  if (request.maxMicros !== tariffMicros) return imageError(res, 409, "image_price_changed", "Image generation price changed. Please try a new request.");
+  if (request.size && !route.image_sizes.includes(request.size)) return imageError(res, 400, "unsupported_image_size", "The selected image size is unavailable.");
+  const key = process.env[route.upstreamApiKeyEnv];
+  if (!key || !imageUpstreamAllowed(route)) return imageUnavailable(res);
+
+  // UUID unique across gateway replicas, matching returned correlation header.
+  const id = "gwi_" + randomUUID();
+  res.locals.requestId = id;
+  res.setHeader("x-gateway-request-id", id);
+  const model = request.model;
+  const provider = route.provider;
+  const breakerId = `image:${model}`;
+  const started = Date.now();
+  const abort = createUpstreamAbort({ req, res, requestId: id, model, protocol: IMAGE_PROTOCOL, provider,
+    timeoutMs: Math.min(positiveTimeout(route.timeoutMs, DEFAULT_UPSTREAM_TIMEOUT_MS), 240_000), gatewayDeadlineAt: gatewayDeadlineAt(res) });
+  let claimed = false, dispatched = false, settled = false, valid = false;
+  let status = 0, evidence = null, failureKind = null, lease;
+  try {
+    if (abort.isAborted()) return imageUnavailable(res);
+    if (await isCircuitOpen(breakerId, model, breakerRequestOptions(res))) return imageUnavailable(res);
+    if (abort.isAborted()) return imageUnavailable(res);
+    try {
+      claimed = await claimImageOperation({ operationId: request.operationId, requestId: id, model, tariffMicros, signal: abort.signal });
+    } catch {
+      // The insert may have committed despite a lost acknowledgment.
+      // No outbound call/alternative claim follows an uncertain insert.
+      failureKind = "claim_unconfirmed";
+      return imageUnavailable(res);
+    }
+    if (!claimed) return imageError(res, 409, "image_operation_already_claimed", "This image generation request cannot be replayed.");
+    if (abort.isAborted()) return imageUnavailable(res);
+    const upstream = imageUpstreamRequest(route, request, key);
+    lease = beginActiveLease("requests", id);
+    defer(lease.then(() => scheduleWindowFlush()));
+    // Exactly ONE outbound attempt; no redirects, retries or fallback model,
+    // including provider 429/5xx and larger-than-replayable image responses.
+    if (abort.isAborted()) return imageUnavailable(res);
+    dispatched = true;
+    const response = await fetch(upstream.url, {
+      method: "POST", headers: upstream.headers, body: JSON.stringify(upstream.body),
+      signal: abort.signal, redirect: "error",
+    });
+    status = response.status;
+    evidence = coniferEvidence(response, route);
+    if (!response.ok) {
+      if (response.body) void response.body.cancel().catch(() => {});
+      failureKind = "provider_rejected";
+      return imageFailed(res);
+    }
+    const body = await readLimitedImageResponse(response, () => abort.isAborted());
+    evidence = coniferEvidence(response, route, body);
+    // Vercel's non-streamed function response body ceiling is 4.5 MB;
+    // keep JSON well below it rather than settle an undeliverable receipt.
+    const maxBase64Chars = process.env.VERCEL && !IS_WORKERS ? 4_000_000 : undefined;
+    const result = evidence.incompatible ? null : normalizeImageResponse(body, route, request, id, Date.now(), maxBase64Chars);
+    if (!result) {
+      failureKind = "invalid_image_response";
+      return imageFailed(res);
+    }
+    valid = true;
+    // Persist exact operation success before returning any priced receipt.
+    // Lost settlement acknowledgment is uncertainty, not reason to replay.
+    try {
+      await settleImageOperation({ operationId: request.operationId, requestId: id, success: true, evidence });
+      settled = true;
+    } catch {
+      failureKind = "settlement_unconfirmed";
+      return imageFailed(res);
+    }
+    if (abort.isAborted()) return imageUnavailable(res);
+    res.json(result);
+  } catch {
+    failureKind = abort.reason() ?? "dispatch_or_response_uncertain";
+    imageFailed(res);
+  } finally {
+    // Never reset/remove a claim. Preserve unknown separately from success.
+    if (claimed && !settled && !valid) {
+      defer(settleImageOperation({ operationId: request.operationId, requestId: id, success: false, evidence }).catch(() => {
+        console.error(JSON.stringify({ type: "image_settlement_unconfirmed", requestId: id }));
+      }));
+    }
+    if (dispatched) {
+      const aborted = abort.reason();
+      const successResponse = valid && settled && !aborted && res.writableEnded && res.statusCode === 200;
+      const countedStatus = aborted === "client" ? 0 : successResponse ? 200 : status && status >= 400 ? status : 502;
+      // Retain known provider charges, or a conservative operator-configured
+      // budget estimate for every dispatched attempt (including uncertainty).
+      // Do NOT count retail customer tariff as provider spend.
+      const estimatedCost = evidence?.costNano != null ? evidence.costNano / 1_000_000_000
+        : route.image_provider_profile === "conifer" ? route.provider_max_cost_usd : route.estimated_provider_cost_usd;
+      recordRequest(provider, model, countedStatus, Date.now() - started, null, null, estimatedCost, false);
+      if (valid) defer(recordBreakerSuccess(breakerId, model));
+      else if (aborted !== "client" && (status === 0 || status >= 500 || status === 429 || status === 200)) {
+        recordUpstreamError(provider, model);
+        defer(recordBreakerFailure(breakerId, model));
+      }
+      log({ requestId: id, model, provider, protocol: IMAGE_PROTOCOL, status: countedStatus,
+        upstreamStatus: status || null, latencyMs: Date.now() - started,
+        images: valid ? 1 : 0, estimatedCost,
+        estimatedCostBasis: evidence?.costNano != null ? "provider_receipt"
+          : route.image_provider_profile === "conifer" ? "provider_cap_budget_estimate" : "configured_provider_estimate",
+        validProviderImage: valid, successResponse,
+        providerRequestId: evidence?.requestId ?? undefined,
+        receiptSettled: settled, failureKind });
+    } else if (failureKind) {
+      console.error(JSON.stringify({ type: "image_dispatch_not_admitted", requestId: id, reason: failureKind }));
+    }
+    abort.cleanup();
+    if (lease) defer(lease.then(() => endActiveLease("requests", id)));
+    defer(scheduleWindowFlush());
+  }
+}
+
 // ─── Endpoints ───────────────────────────────────────────────────────────────
 
 // LIVENESS: is this process alive and able to serve? Must be a pure
@@ -2016,7 +2197,7 @@ app.get("/health/live", (_req, res) => {
 // being unable to do its job, and the circuit breakers already handle that at
 // request time.
 app.get("/health/ready", (_req, res) => {
-  const allRoutes = routes();
+  const allRoutes = allOperationalRoutes();
   const load = gatewayLoadSnapshot();
   // Autoscale signal: an instance at its concurrency ceiling reports not
   // ready so the platform routes NEW work to a fresher replica instead of
@@ -2042,7 +2223,7 @@ app.get("/health/ready", (_req, res) => {
 // Detailed health (unchanged shape, still does live reads). Kept at /health so
 // existing dashboards and uptime checks keep working.
 app.get("/health", async (_req, res) => {
-  const allRoutes = routes();
+  const allRoutes = allOperationalRoutes();
   const configuredProviders = [...new Set(allRoutes.map(r => r.provider || r.upstreamApiKeyEnv || "unknown"))];
   const [activeRequests, activeStreams, cbDetails] = await Promise.all([
     countActiveLeases("requests"),
@@ -2074,7 +2255,7 @@ app.get("/health", async (_req, res) => {
 });
 
 app.get("/metrics", metricsAuth, async (req, res) => {
-  const allRoutes = routes();
+  const allRoutes = allOperationalRoutes();
   const configuredProviders = [...new Set(allRoutes.map(r => r.provider || r.upstreamApiKeyEnv || "unknown"))];
   const configuredModels = [...new Set(allRoutes.map(r => r.id))];
 
@@ -2122,7 +2303,7 @@ app.get("/metrics", metricsAuth, async (req, res) => {
       activeStreams: "streaming responses with a live lease right now",
       latency: `percentiles (nearest-rank) plus arithmetic mean (avg), over the most recent ${500} recorded attempts per bucket`,
       tokens: "input is uncached-only input; cacheRead/cacheWrite are separate buckets; total = input + cacheRead + cacheWrite + output",
-      estimatedSpend: "estimate from each route's configured per-million prices times recorded tokens - not a provider invoice",
+      estimatedSpend: "estimate from configured token prices; images use provider receipt when available, otherwise configured provider estimate or provider cap budget estimate (including uncertain dispatch); not a provider invoice",
       dayBoundary: "Africa/Lagos (WAT, UTC+1, no DST) - daily rollups start at 12am WAT",
       dailyRetention: "unbounded (gw_metrics_daily rows are never deleted)",
     },
@@ -2171,8 +2352,10 @@ function resolvedCostFor(r, atMs) {
 app.get("/v1/models", modelsAuth, (_req, res) => {
   const allRoutes = routes();
   const now = Date.now();
+  const images = enabledImageRoutes(allRoutes).map(imageCatalogEntry);
+  const withImages = payload => images.length ? { ...payload, data: [...payload.data, ...images] } : payload;
   if (modelsPayloadCache.source === allRoutes && modelsPayloadCache.payload && now < modelsPayloadCache.validUntil) {
-    return res.json(modelsPayloadCache.payload);
+    return res.json(withImages(modelsPayloadCache.payload));
   }
   // Earliest upcoming tier boundary across scheduled routes bounds this
   // payload's lifetime (60s cap; see the cache declaration above). Routes
@@ -2213,9 +2396,24 @@ app.get("/v1/models", modelsAuth, (_req, res) => {
   });
   const payload = { object: "list", data };
   modelsPayloadCache = { source: allRoutes, payload, validUntil };
-  res.json(payload);
+  res.json(withImages(payload));
 });
 
+// Image JSON/base64 buffers need a stricter per-instance concurrency ceiling
+// than token streaming. Release only when the entire handler finishes, not
+// at an early client disconnect while upstream/settlement is still pending.
+const configuredImageConcurrency = Number(process.env.MAX_CONCURRENT_IMAGE_REQUESTS || (IS_WORKERS ? 1 : 2));
+const maxConcurrentImages = Number.isInteger(configuredImageConcurrency) && configuredImageConcurrency > 0
+  ? Math.min(configuredImageConcurrency, IS_WORKERS ? 1 : 4) : 1;
+let inFlightImages = 0;
+async function imageConcurrencyHandler(req, res) {
+  if (inFlightImages >= maxConcurrentImages) return imageUnavailable(res);
+  inFlightImages++;
+  try { await handleImageGeneration(req, res); }
+  catch { imageFailed(res); }
+  finally { inFlightImages--; }
+}
+app.post("/v1/images/generations", imageAuth, concurrencyGuard, spendLimitGuard, imageConcurrencyHandler);
 app.post("/v1/chat/completions", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
 app.post("/v1/responses", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
 app.post("/v1/messages", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
@@ -2223,7 +2421,7 @@ app.post("/v1beta/models/:modelAction", auth, concurrencyGuard, spendLimitGuard,
 
 app.get("/v1/debug/routes", metricsAuth, (_req, res) => {
   res.json({
-    routes: routes().map(r => ({
+    routes: [...routes(), ...configuredImageRoutes()].map(r => ({
       id: r.id,
       aliases: aliasStrings(r.aliases),
       protocol: r.protocol,
@@ -2232,8 +2430,13 @@ app.get("/v1/debug/routes", metricsAuth, (_req, res) => {
       upstreamModel: r.upstreamModel || r.id,
       upstreamApiKeyEnv: r.upstreamApiKeyEnv,
       priority: r.priority ?? 100,
-      enabled: r.enabled !== false,
+      enabled: r.protocol === IMAGE_PROTOCOL ? enabledImageRoutes().some(route => route.id === r.id) : r.enabled !== false,
       cost: r.cost,
+      ...(r.protocol === IMAGE_PROTOCOL ? {
+        image_sizes: r.image_sizes, image_default_size: r.image_default_size,
+        image_quality: r.image_quality, image_output_estimates_usd: r.image_output_estimates_usd,
+        provider_max_cost_usd: r.provider_max_cost_usd, estimated_provider_cost_usd: r.estimated_provider_cost_usd, image_provider_profile: r.image_provider_profile,
+      } : {}),
       context_window: r.context_window,
       reasoning: r.reasoning,
       source: discovered.includes(r) ? "discovered" : "configured",
@@ -2332,6 +2535,7 @@ if (!IS_WORKERS) {
 // must not stop the gateway from booting and serving the routes that are
 // valid. Everything it reports is a problem that would otherwise only ever
 // surface as a user-visible 502 on the first request that hits it.
+configuredImageRoutes();
 validateStartupConfig({
   routeSources: [
     ["MODEL_ROUTES_JSON", parseRouteList("MODEL_ROUTES_JSON")],
