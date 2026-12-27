@@ -7,6 +7,7 @@ import { inflateSync } from "node:zlib";
 export const IMAGE_PROTOCOL = "openai-images";
 const MAX_PROMPT_BYTES = 16_384;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_PREFLIGHT_ERROR_BYTES = 64 * 1024;
 const MAX_PNG_BYTES = 6 * 1024 * 1024;
 const MAX_PIXELS = 16_777_216;
 const MAX_DECODED_BYTES = 20 * 1024 * 1024;
@@ -246,6 +247,25 @@ export function parseImageRequest(body, operationId) {
   return { model: body.model, prompt: body.prompt, size: body.size, quality: body.quality, imageQuoteVersion: body.image_quote_version, maxMicros, operationId };
 }
 
+export function parseImageStatusRequest(body, operationId) {
+  const keys = ["model", "size", "quality", "image_quote_version", "max_cost_usd"];
+  if (!object(body) || Object.keys(body).length !== keys.length || Object.keys(body).some(key => !keys.includes(key))) return null;
+  if (typeof operationId !== "string" || !OPAQUE_OPERATION.test(operationId) ||
+      typeof body.model !== "string" || !SAFE_ID.test(body.model) || !dimensions(body.size) ||
+      !QUALITY.has(body.quality) || typeof body.image_quote_version !== "string" || !QUOTE_VERSION.test(body.image_quote_version)) return null;
+  const tariffMicros = usdToMicros(body.max_cost_usd);
+  if (tariffMicros === null || tariffMicros <= 0) return null;
+  return { operationId, model: body.model, size: body.size, quality: body.quality, version: body.image_quote_version, tariffMicros };
+}
+
+export function imagePreflightReceipt({ operationId, model, size, quality, version, tariffMicros }, requestId) {
+  return {
+    id: requestId, operation_id: operationId, model, size, quality,
+    image_quote_version: version, quoted_cost_usd: tariffMicros / 1_000_000,
+    status: "provider_refused_before_dispatch", usage: { images: 0, cost_usd: 0 },
+  };
+}
+
 export function imageUpstreamRequest(route, request, secret, quote = resolveImageQuote(route, request)) {
   if (quote.error) throw new Error("invalid_image_quote");
   const headers = { "Content-Type": "application/json", Accept: "application/json" };
@@ -270,11 +290,11 @@ export function imageUpstreamRequest(route, request, secret, quote = resolveImag
 // Read bounded bytes even for chunked responses. Never fetch URL-only images,
 // follow redirects, copy provider response headers/errors, or parse unbounded
 // JSON. The base64/PNG validation is independent of provider usage fields.
-export async function readLimitedImageResponse(response, aborted) {
+export async function readLimitedImageResponse(response, aborted, maxBytes = MAX_RESPONSE_BYTES) {
   const declared = response.headers.get("content-length");
   const body = response.body;
   if (!body) throw new Error("empty_response");
-  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > MAX_RESPONSE_BYTES)) {
+  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > maxBytes)) {
     void body.cancel().catch(() => {});
     throw new Error("response_too_large");
   }
@@ -288,7 +308,7 @@ export async function readLimitedImageResponse(response, aborted) {
       const { done, value } = await reader.read();
       if (done) { complete = true; break; }
       length += value.byteLength;
-      if (length > MAX_RESPONSE_BYTES) throw new Error("response_too_large");
+      if (length > maxBytes) throw new Error("response_too_large");
       chunks.push(value);
     } while (true);
     if (aborted()) throw new Error("aborted");
@@ -387,6 +407,48 @@ export function normalizeImageResponse(body, route, request, requestId, now = Da
     ...(quote.version ? { size: quote.size, quality: quote.quality, image_quote_version: quote.version } : {}),
     usage: { images: 1, cost_usd: quote.tariffMicros / 1_000_000 },
   };
+}
+
+// Current canonical Conifer gateway docs define no_eligible_model (HTTP
+// 422, OpenAI invalid_request_error) as pre-dispatch eligibility refusal,
+// including the per-request worst-case list-price cap or lack of an allowed
+// host. They do not define a separate structured reason for price vs policy.
+// Trust only the documented complete envelope on the exact configured
+// canonical endpoint, with matching request ID and no contrary evidence.
+// Older Conifer docs on other endpoint/SDK versions describe 402 ceiling
+// errors; intentionally do NOT accept that different protocol as proof.
+export async function coniferPreflightRefusal(response, route, quote, aborted) {
+  if (response.status !== 422 || route.image_provider_profile !== "conifer" ||
+      !quote?.version || quote.providerBudgetBasis !== "cap" || quote.providerBudgetMicros <= 0) return null;
+  const url = new URL(route.upstreamBaseURL);
+  if (url.origin !== "https://gateway-api.conifer.build" || url.pathname.replace(/\/$/, "") !== "/v1") return null;
+  const header = name => response.headers.get(name);
+  if (header("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return null;
+  const id = header("x-conifer-request-id");
+  if (typeof id !== "string" || !/^req_[0-9A-HJKMNP-TV-Z]{26}$/i.test(id)) return null;
+  for (const alias of ["x-request-id", "request-id"]) if (header(alias) !== null && header(alias) !== id) return null;
+  const cost = header("x-conifer-cost-nanousd");
+  if (cost !== null && cost !== "0") return null;
+  const replay = header("x-conifer-replayed");
+  if (replay !== null && replay !== "false") return null;
+  // These are answer/replay/commit evidence, not a pristine refusal.
+  for (const contrary of ["x-conifer-replay-of", "x-conifer-model", "x-conifer-effective-model",
+    "x-conifer-router", "x-conifer-own-key", "x-conifer-keepalive", "x-conifer-list-cost-nanousd"]) {
+    if (header(contrary) !== null) return null;
+  }
+  const requestedModel = header("x-conifer-requested-model");
+  if (requestedModel !== null && requestedModel !== route.upstreamModel) return null;
+  let body;
+  try { body = await readLimitedImageResponse(response, aborted, MAX_PREFLIGHT_ERROR_BYTES); }
+  catch { return null; }
+  // Unknown envelope shapes are uncertain, not zero. Never persist/copy the
+  // provider's message, quote figures, details or raw JSON.
+  if (!object(body) || Object.keys(body).length !== 1 || !object(body.error)) return null;
+  const e = body.error;
+  if (Object.keys(e).length !== 4 || Object.keys(e).some(key => !["type", "code", "message", "request_id"].includes(key)) ||
+      e.type !== "invalid_request_error" || e.code !== "no_eligible_model" ||
+      e.request_id !== id || typeof e.message !== "string" || !e.message.trim()) return null;
+  return { requestId: id, costNano: 0, code: "no_eligible_model" };
 }
 
 // Cost and receipt evidence from the explicitly configured canonical

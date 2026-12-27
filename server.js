@@ -29,9 +29,12 @@ import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js
 import {
   IMAGE_PROTOCOL, parseImageRoutes, imageCatalogEntry, parseImageRequest, resolveImageQuote,
   imageUpstreamRequest, readLimitedImageResponse, normalizeImageResponse,
-  coniferEvidence,
+  coniferEvidence, coniferPreflightRefusal, imagePreflightReceipt, parseImageStatusRequest,
 } from "./image-routes.js";
-import { imageStoreConfigured, claimImageOperation, settleImageOperation } from "./image-operation-store.js";
+import {
+  imageStoreConfigured, claimImageOperation, settleImageOperation,
+  settleImagePreflightRefusal, lookupImagePreflightRefusal,
+} from "./image-operation-store.js";
 
 
 // Cloudflare Workers detection: on Workers the Node http server is provided
@@ -99,7 +102,7 @@ app.use((req, res, next) => {
   res.locals.requestStartedAt = Date.now();
   res.setHeader("x-gateway-request-id", id);
   // Private, paid binary output and all its errors must never be cached.
-  if (String(req.path || "").replace(/\/+$/, "").toLowerCase() === "/v1/images/generations") {
+  if (isImagePath(req)) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Should-Retry", "false");
   }
@@ -112,7 +115,7 @@ app.use((req, res, next) => {
 // text/* as string, 25mb cap, 400 on malformed JSON). Node keeps express.json.
 const WORKERS_BODY_LIMIT = 25 * 1024 * 1024;
 const IMAGE_BODY_LIMIT = 32 * 1024;
-const isImagePath = req => String(req.path || "").replace(/\/+$/, "").toLowerCase() === "/v1/images/generations";
+const isImagePath = req => ["/v1/images/generations", "/v1/images/operation-status"].includes(String(req.path || "").replace(/\/+$/, "").toLowerCase());
 function workersBodyParser() {
   return (req, res, next) => {
     if (req.method === "GET" || req.method === "HEAD") return next();
@@ -2077,7 +2080,7 @@ async function handleImageGeneration(req, res) {
   const started = Date.now();
   const abort = createUpstreamAbort({ req, res, requestId: id, model, protocol: IMAGE_PROTOCOL, provider,
     timeoutMs: Math.min(positiveTimeout(route.timeoutMs, DEFAULT_UPSTREAM_TIMEOUT_MS), 240_000), gatewayDeadlineAt: gatewayDeadlineAt(res) });
-  let claimed = false, dispatched = false, settled = false, valid = false;
+  let claimed = false, dispatched = false, settled = false, valid = false, refusalAttempted = false;
   let status = 0, evidence = null, failureKind = null, lease;
   try {
     if (abort.isAborted()) return imageUnavailable(res);
@@ -2109,7 +2112,33 @@ async function handleImageGeneration(req, res) {
     status = response.status;
     evidence = coniferEvidence(response, route, undefined, quote);
     if (!response.ok) {
-      if (response.body) void response.body.cancel().catch(() => {});
+      const refusal = await coniferPreflightRefusal(response, route, quote, () => abort.isAborted());
+      if (refusal) {
+        // Only this explicit canonical preflight refusal proves the external
+        // provider was not contacted and no provider-side hold was created.
+        // Persist it before sending a usable proof. A lost ACK is ambiguous
+        // to Entry and may be resolved only by the metadata status route.
+        evidence = refusal;
+        refusalAttempted = true;
+        failureKind = "provider_preflight_refused";
+        try {
+          await settleImagePreflightRefusal({ operationId: request.operationId, requestId: id, model, quote, evidence });
+          settled = true;
+        } catch {
+          failureKind = "refusal_settlement_unconfirmed";
+          return imageFailed(res);
+        }
+        if (abort.isAborted()) return imageUnavailable(res);
+        const receipt = imagePreflightReceipt({ operationId: request.operationId, model, ...quote }, id);
+        return res.status(422).json({
+          error: {
+            type: "ImageGenerationError", code: "image_preflight_refused",
+            message: "Image generation could not be started.", requestId: id,
+          },
+          receipt,
+        });
+      }
+      if (response.body && !response.bodyUsed) void response.body.cancel().catch(() => {});
       failureKind = "provider_rejected";
       return imageFailed(res);
     }
@@ -2140,7 +2169,7 @@ async function handleImageGeneration(req, res) {
     imageFailed(res);
   } finally {
     // Never reset/remove a claim. Preserve unknown separately from success.
-    if (claimed && !settled && !valid) {
+    if (claimed && !settled && !valid && !refusalAttempted) {
       defer(settleImageOperation({ operationId: request.operationId, requestId: id, success: false, evidence }).catch(() => {
         console.error(JSON.stringify({ type: "image_settlement_unconfirmed", requestId: id }));
       }));
@@ -2163,7 +2192,7 @@ async function handleImageGeneration(req, res) {
       log({ requestId: id, model, provider, protocol: IMAGE_PROTOCOL, status: countedStatus,
         upstreamStatus: status || null, latencyMs: Date.now() - started,
         images: valid ? 1 : 0, estimatedCost,
-        estimatedCostBasis: evidence?.costNano != null ? "provider_receipt"
+        estimatedCostBasis: refusalAttempted ? "provider_preflight_refusal" : evidence?.costNano != null ? "provider_receipt"
           : quote.providerBudgetBasis === "cap" ? "provider_cap_budget_estimate" : "configured_provider_estimate",
         imageSize: quote.size, imageQuality: quote.quality ?? undefined, imageQuoteVersion: quote.version ?? undefined,
         validProviderImage: valid, successResponse,
@@ -2420,6 +2449,24 @@ async function imageConcurrencyHandler(req, res) {
   finally { inFlightImages--; }
 }
 app.post("/v1/images/generations", imageAuth, concurrencyGuard, spendLimitGuard, imageConcurrencyHandler);
+// Read-only narrow affirmative refusal lookup (never regenerates, never
+// retrieves images, and does not disclose other operation outcomes).
+app.post("/v1/images/operation-status", imageAuth, async (req, res) => {
+  const request = parseImageStatusRequest(req.body, req.get("Idempotency-Key"));
+  if (!request) return imageError(res, 400, "invalid_image_request", "Invalid image operation request.");
+  try {
+    const id = await lookupImagePreflightRefusal(request);
+    if (id) {
+      // Match the original durable receipt identity, not this lookup's
+      // transport correlation ID; callers validate both header and body.
+      res.setHeader("x-gateway-request-id", id);
+      return res.json({ receipt: imagePreflightReceipt(request, id) });
+    }
+  } catch {
+    // DB unavailable or an unconfirmed read is unresolved, not zero.
+  }
+  return imageError(res, 409, "image_operation_unresolved", "Image generation outcome is not confirmed.");
+});
 app.post("/v1/chat/completions", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
 app.post("/v1/responses", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
 app.post("/v1/messages", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
