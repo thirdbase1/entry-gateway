@@ -1360,7 +1360,17 @@ const defer = (p) => {
   }
 };
 
-async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, circuitPrechecked = false) {
+// Conifer documents this canonical receipt header on every response, including
+// errors. Accept only its documented req_ + 26 character identifier shape;
+// arbitrary provider headers, aliases and duplicate/comma-separated values
+// never become log metadata. This is a correlation ID, not a cost receipt.
+function coniferRequestId(provider, headers) {
+  if (provider !== "conifer") return undefined;
+  const value = headers.get("x-conifer-request-id");
+  return typeof value === "string" && /^req_[A-Za-z0-9]{26}$/.test(value) ? value : undefined;
+}
+
+async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, circuitPrechecked = false, routeIndex = 0) {
   const key = process.env[r.upstreamApiKeyEnv];
   if (!key) {
     // Config error, not an upstream failure: handle()'s catch skips breaker/
@@ -1421,6 +1431,8 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   let streamLease;
   let usage = null;
   let attemptRecorded = false;
+  let upstreamStatus;
+  let upstreamRequestIdForDiagnostics;
   // Self-healing in-flight tracking (see beginActiveLease in metrics-store):
   // the old +/- gauge permanently leaked +1 on every dropped decrement and
   // drifted into the thousands. The lease is begun immediately (not awaited
@@ -1530,6 +1542,11 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       body: JSON.stringify(outgoingBody),
       signal: upstreamAbort.signal,
     });
+
+    // Capture before any early HTTP-error throw or body read. The header is
+    // retained only for this attempt's structured server-side diagnostic.
+    upstreamStatus = response.status;
+    upstreamRequestIdForDiagnostics = coniferRequestId(provider, response.headers);
 
     if (response.status >= 500 || response.status === 429) {
       const text = await readUpstreamErrorSnippet(response);
@@ -1726,7 +1743,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
 
     if (response.ok) defer(recordBreakerSuccess(breakerId, model));
     recordRequest(provider, model, response.status, latencyMs, ttft, normalizedUsage, estimatedCost, isFallback);
-    log({ requestId: id, model, protocol: p, provider, status: response.status, latencyMs, ttftMs: ttft, firstByteMs, firstVisibleMs, streamTerminal: streamOutcome?.snapshot().terminal, streamFinishReason: streamOutcome?.snapshot().finishReason, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, pricingTier, isFallback });
+    log({ requestId: id, model, protocol: p, provider, routeIndex, upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, status: response.status, latencyMs, ttftMs: ttft, firstByteMs, firstVisibleMs, streamTerminal: streamOutcome?.snapshot().terminal, streamFinishReason: streamOutcome?.snapshot().finishReason, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, pricingTier, isFallback });
   } catch (e) {
     // The 5xx/429 branch records the failure before throwing so it can retain
     // the real upstream status. Only network-level failures reach this catch
@@ -1768,7 +1785,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     if (!res.headersSent) {
       for (const name of res.getHeaderNames()) if (forwardableResponseHeader(name) || name === "x-upstream-request-id") res.removeHeader(name);
     }
-    console.error(JSON.stringify({ type: "upstream_attempt_failed", requestId: id, model, protocol: p, provider, elapsedMs: Date.now() - started, firstByteMs, ttftMs: ttft, firstVisibleMs, abortReason, streamOutcome: e.streamOutcome ?? null, headersSent: res.headersSent }));
+    console.error(JSON.stringify({ type: "upstream_attempt_failed", requestId: id, model, protocol: p, provider, routeIndex, upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, elapsedMs: Date.now() - started, firstByteMs, ttftMs: ttft, firstVisibleMs, abortReason, streamOutcome: e.streamOutcome ?? null, headersSent: res.headersSent }));
     throw e;
   } finally {
     upstreamAbort.cleanup();
@@ -1889,7 +1906,7 @@ async function handle(req, res) {
     }
     try {
       const skipProxyCheck = breakerChecked && i === firstViableIndex;
-      await proxy(req, res, r, p, model, action, id, i > 0, cbProvider, skipProxyCheck);
+      await proxy(req, res, r, p, model, action, id, i > 0, cbProvider, skipProxyCheck, i);
       return;
     } catch (e) {
       if (e.clientDisconnected || req.aborted || (res.destroyed && !res.writableEnded)) {
