@@ -1,6 +1,7 @@
-// Images are a separate, explicit, fixed-tariff capability. Never infer
+// Images are a separate, explicit, versioned-tariff capability. Never infer
 // generation from a text model's vision/input capability or token prices.
 import { operationHash } from "./image-operation-store.js";
+import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
 
 export const IMAGE_PROTOCOL = "openai-images";
@@ -11,7 +12,10 @@ const MAX_PIXELS = 16_777_216;
 const MAX_DECODED_BYTES = 20 * 1024 * 1024;
 const OPAQUE_OPERATION = /^[A-Za-z0-9_-]{16,128}$/;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9/_.:-]{0,127}$/;
-const ALLOWED_FIELDS = new Set(["model", "prompt", "n", "size", "max_cost_usd"]);
+const ALLOWED_FIELDS = new Set(["model", "prompt", "n", "size", "quality", "max_cost_usd", "image_quote_version"]);
+const QUALITY = new Set(["low", "medium", "high", "standard", "hd", "xhigh", "max"]);
+const QUOTE_VERSION = /^[a-f0-9]{64}$/;
+const positiveRate = value => usdToMicros(value) !== null && value > 0;
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const nonempty = value => typeof value === "string" && value.trim() === value && value.length > 0;
 
@@ -42,6 +46,44 @@ function validBase(base) {
   } catch { return false; }
 }
 
+// Matrix rows are explicit size × quality offer combinations; never
+// compute a Cartesian product or extrapolate absent prices.
+function matrixProblem(route) {
+  const matrix = route.image_tariffs;
+  if (!Array.isArray(matrix) || matrix.length === 0 || matrix.length > 84) return "invalid image tariff matrix";
+  if (!QUALITY.has(route.image_default_quality)) return "invalid default image quality";
+  if (!dimensions(route.image_default_size)) return "invalid default image size";
+  // Matrix is the sole source of pricing/quality truth. Old fixed controls
+  // have no defined inheritance precedence and must not coexist.
+  for (const field of ["image_quality", "image_output_estimates_usd", "provider_max_cost_usd", "estimated_provider_cost_usd"]) {
+    if (route[field] !== undefined) return "ambiguous fixed and matrix image configuration";
+  }
+  const conifer = route.image_provider_profile === "conifer";
+  const allowed = new Set(["size", "quality", "retail_cost_usd", "image_output_estimate_usd", conifer ? "provider_max_cost_usd" : "estimated_provider_cost_usd"]);
+  const pairs = new Set(), sizes = new Set();
+  for (const row of matrix) {
+    if (!object(row) || Object.keys(row).some(key => !allowed.has(key))) return "invalid image tariff fields";
+    if (!dimensions(row.size) || !QUALITY.has(row.quality)) return "invalid image tariff pair";
+    const pair = row.size + "|" + row.quality;
+    if (pairs.has(pair)) return "duplicate image tariff pair";
+    pairs.add(pair); sizes.add(row.size);
+    if (!positiveRate(row.retail_cost_usd)) return "positive image retail tariff required";
+    const providerBudget = conifer ? row.provider_max_cost_usd : row.estimated_provider_cost_usd;
+    if (!positiveRate(providerBudget)) return "positive per-pair provider budget required";
+    if (row.image_output_estimate_usd !== undefined &&
+        (!positiveRate(row.image_output_estimate_usd) || (conifer && row.image_output_estimate_usd > providerBudget))) return "invalid per-pair output estimate";
+  }
+  if (sizes.size > 12) return "too many image sizes";
+  const defaultPair = matrix.find(row => row.size === route.image_default_size && row.quality === route.image_default_quality);
+  if (!defaultPair) return "default image size and quality must be a priced pair";
+  // Optional redundancy for operators migrating fixed configs, with strict
+  // equality rather than a stale default price or unsupported-size union.
+  if (route.cost !== undefined && (!object(route.cost) || Object.keys(route.cost).length !== 1 || route.cost.image !== defaultPair.retail_cost_usd)) return "default cost must equal default priced pair";
+  if (route.image_sizes !== undefined && (!Array.isArray(route.image_sizes) || route.image_sizes.length !== sizes.size ||
+      new Set(route.image_sizes).size !== sizes.size || route.image_sizes.some(size => !sizes.has(size)))) return "image sizes must match tariff matrix";
+  return null;
+}
+
 export function imageRouteProblem(route) {
   if (!object(route)) return "route must be an object";
   if (route.protocol !== IMAGE_PROTOCOL) return "explicit image protocol required";
@@ -53,13 +95,20 @@ export function imageRouteProblem(route) {
   if (!nonempty(route.upstreamModel) || !SAFE_ID.test(route.upstreamModel)) return "invalid upstream model";
   if (typeof route.upstreamApiKeyEnv !== "string" || !/^[A-Z][A-Z0-9_]{0,127}$/.test(route.upstreamApiKeyEnv)) return "invalid upstream secret reference";
   if (route.authStyle !== undefined && !["bearer", "x-api-key", "x-goog-api-key"].includes(route.authStyle)) return "unsupported auth style";
-  if (!object(route.cost) || Object.keys(route.cost).length !== 1 || usdToMicros(route.cost.image) === null || route.cost.image <= 0) return "positive per-image USD tariff required";
-  if (!Array.isArray(route.image_sizes) || !route.image_sizes.length || route.image_sizes.length > 12 || route.image_sizes.some(size => !dimensions(size)) || new Set(route.image_sizes).size !== route.image_sizes.length) return "explicit supported image sizes required";
-  if (!route.image_sizes.includes(route.image_default_size)) return "default size must be supported";
-  if (route.image_output_estimates_usd !== undefined && (!object(route.image_output_estimates_usd) ||
-      Object.keys(route.image_output_estimates_usd).length !== route.image_sizes.length ||
-      route.image_sizes.some(size => usdToMicros(route.image_output_estimates_usd[size]) === null))) return "invalid provider output estimates";
-  if (route.image_quality !== undefined && !["low", "medium", "high", "standard", "hd", "xhigh", "max"].includes(route.image_quality)) return "invalid fixed image quality";
+  const matrix = route.image_tariffs !== undefined;
+  if (matrix) {
+    const problem = matrixProblem(route);
+    if (problem) return problem;
+  } else {
+    if (route.image_default_quality !== undefined) return "default quality requires a priced matrix";
+    if (!object(route.cost) || Object.keys(route.cost).length !== 1 || !positiveRate(route.cost.image)) return "positive per-image USD tariff required";
+    if (!Array.isArray(route.image_sizes) || !route.image_sizes.length || route.image_sizes.length > 12 || route.image_sizes.some(size => !dimensions(size)) || new Set(route.image_sizes).size !== route.image_sizes.length) return "explicit supported image sizes required";
+    if (!route.image_sizes.includes(route.image_default_size)) return "default size must be supported";
+    if (route.image_output_estimates_usd !== undefined && (!object(route.image_output_estimates_usd) ||
+        Object.keys(route.image_output_estimates_usd).length !== route.image_sizes.length ||
+        route.image_sizes.some(size => usdToMicros(route.image_output_estimates_usd[size]) === null))) return "invalid provider output estimates";
+    if (route.image_quality !== undefined && !QUALITY.has(route.image_quality)) return "invalid fixed image quality";
+  }
   if (route.image_response_format !== undefined && route.image_response_format !== "b64_json") return "unsupported response format";
   if (route.image_output_format !== undefined && route.image_output_format !== "png") return "unsupported output format";
   if (route.image_response_format && route.image_output_format) return "ambiguous response format";
@@ -71,11 +120,11 @@ export function imageRouteProblem(route) {
   if (route.image_provider_profile === "conifer") {
     const url = new URL(route.upstreamBaseURL);
     if (url.origin !== "https://gateway-api.conifer.build" || url.pathname.replace(/\/$/, "") !== "/v1" || route.authStyle && route.authStyle !== "bearer") return "invalid Conifer endpoint/auth profile";
-    if (!route.provider_max_cost_usd || !route.image_quality || route.image_response_format) return "Conifer requires upstream cost cap and fixed quality";
+    if (route.image_response_format || (!matrix && (!route.provider_max_cost_usd || !route.image_quality))) return "Conifer requires upstream cost cap and explicit quality";
     if (route.estimated_provider_cost_usd !== undefined) return "Conifer uses its separate cap/receipt";
   } else {
     if (route.provider_max_cost_usd !== undefined) return "upstream cap not supported by provider profile";
-    if (usdToMicros(route.estimated_provider_cost_usd) === null || route.estimated_provider_cost_usd <= 0) return "positive separate provider cost estimate required";
+    if (!matrix && !positiveRate(route.estimated_provider_cost_usd)) return "positive separate provider cost estimate required";
   }
   // Explicitly disallow route controls with undefined image charging semantics.
   for (const key of ["aliases", "pricing_schedule", "billingMultiplier", "headers", "upstreamPath"]) {
@@ -99,20 +148,87 @@ export function parseImageRoutes(raw, onProblem = () => {}) {
   });
 }
 
+const sortKey = row => row.size + "|" + row.quality;
+const rowOrder = (a, b) => sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0;
+const pricedRows = route => [...route.image_tariffs].sort(rowOrder);
+
+export function imageQuoteVersion(route) {
+  if (!route.image_tariffs) return null;
+  // Fixed field order, ASCII tuple ordering, integer monetary amounts.
+  // Bind private dispatch policy as well as public retail offers without
+  // exposing cap values or credential material. Any policy/price drift
+  // invalidates an old authorization before a durable claim or upstream call.
+  const canonical = [
+    "entry-image-quote-v1", route.id, route.provider, route.upstreamBaseURL,
+    route.upstreamModel, route.authStyle ?? "bearer",
+    route.image_provider_profile ?? null, route.image_response_format ?? null,
+    route.image_output_format ?? null, route.image_default_size, route.image_default_quality,
+    ...pricedRows(route).map(row => [
+      row.size, row.quality, usdToMicros(row.retail_cost_usd),
+      usdToMicros(row.provider_max_cost_usd), usdToMicros(row.estimated_provider_cost_usd),
+      usdToMicros(row.image_output_estimate_usd),
+    ]),
+  ];
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
 export function imageCatalogEntry(route) {
-  // Do not expose any upstream address, key env name, internal options or
-  // provider cost cap to inference clients.
-  return {
+  // No provider address, key refs, internal options, or cap disclosed.
+  const common = {
     id: route.id,
     object: "model",
     name: route.name || route.id,
     owned_by: route.provider,
     modelType: "image",
     protocols: [IMAGE_PROTOCOL],
-    cost: { image: route.cost.image },
-    image_sizes: [...route.image_sizes],
+  };
+  if (!route.image_tariffs) {
+    return {
+      ...common, cost: { image: route.cost.image },
+      image_sizes: [...route.image_sizes],
+      image_default_size: route.image_default_size,
+      ...(route.image_quality ? { image_quality: route.image_quality } : {}),
+    };
+  }
+  const rows = pricedRows(route);
+  const selectedDefault = rows.find(row => row.size === route.image_default_size && row.quality === route.image_default_quality);
+  return {
+    ...common, cost: { image: selectedDefault.retail_cost_usd },
+    image_sizes: [...new Set(rows.map(row => row.size))],
+    image_qualities: [...new Set(rows.map(row => row.quality))],
     image_default_size: route.image_default_size,
-    ...(route.image_quality ? { image_quality: route.image_quality } : {}),
+    image_default_quality: route.image_default_quality,
+    image_quote_version: imageQuoteVersion(route),
+    image_tariffs: rows.map(row => ({ size: row.size, quality: row.quality, cost_usd: row.retail_cost_usd })),
+  };
+}
+
+// Resolve exactly once before claiming an operation. Internal snapshots are
+// carried through the upstream body, selected provider cap, metering and
+// receipt; no downstream helper may independently substitute defaults or cap.
+export function resolveImageQuote(route, request) {
+  const size = request.size ?? route.image_default_size;
+  if (!route.image_tariffs) {
+    if (!route.image_sizes.includes(size)) return { error: "unsupported_image_size" };
+    if (request.quality !== undefined && request.quality !== route.image_quality) return { error: "unsupported_image_quality" };
+    const tariffMicros = usdToMicros(route.cost.image);
+    if (request.imageQuoteVersion !== undefined || request.maxMicros !== tariffMicros) return { error: "image_price_changed" };
+    return {
+      size, quality: route.image_quality ?? null, tariffMicros, version: null,
+      providerBudgetMicros: usdToMicros(route.provider_max_cost_usd ?? route.estimated_provider_cost_usd),
+      providerBudgetBasis: route.image_provider_profile === "conifer" ? "cap" : "estimate",
+    };
+  }
+  const version = imageQuoteVersion(route);
+  const quality = request.quality ?? route.image_default_quality;
+  const row = route.image_tariffs.find(row => row.size === size && row.quality === quality);
+  if (!row) return { error: "unsupported_image_tariff" };
+  const tariffMicros = usdToMicros(row.retail_cost_usd);
+  if (request.imageQuoteVersion !== version || request.maxMicros !== tariffMicros) return { error: "image_price_changed" };
+  return {
+    size, quality, tariffMicros, version,
+    providerBudgetMicros: usdToMicros(row.provider_max_cost_usd ?? row.estimated_provider_cost_usd),
+    providerBudgetBasis: route.image_provider_profile === "conifer" ? "cap" : "estimate",
   };
 }
 
@@ -123,18 +239,21 @@ export function parseImageRequest(body, operationId) {
   if (typeof body.prompt !== "string" || !body.prompt.trim() || Buffer.byteLength(body.prompt, "utf8") > MAX_PROMPT_BYTES) return null;
   if (body.n !== undefined && body.n !== 1) return null;
   if (body.size !== undefined && !dimensions(body.size)) return null;
+  if (body.quality !== undefined && !QUALITY.has(body.quality)) return null;
+  if (body.image_quote_version !== undefined && (typeof body.image_quote_version !== "string" || !QUOTE_VERSION.test(body.image_quote_version))) return null;
   const maxMicros = usdToMicros(body.max_cost_usd);
   if (maxMicros === null || maxMicros <= 0) return null;
-  return { model: body.model, prompt: body.prompt, size: body.size, maxMicros, operationId };
+  return { model: body.model, prompt: body.prompt, size: body.size, quality: body.quality, imageQuoteVersion: body.image_quote_version, maxMicros, operationId };
 }
 
-export function imageUpstreamRequest(route, request, secret) {
+export function imageUpstreamRequest(route, request, secret, quote = resolveImageQuote(route, request)) {
+  if (quote.error) throw new Error("invalid_image_quote");
   const headers = { "Content-Type": "application/json", Accept: "application/json" };
   const auth = route.authStyle ?? "bearer";
   if (auth === "bearer") headers.Authorization = `Bearer ${secret}`;
   else headers[auth] = secret;
-  const body = { model: route.upstreamModel, prompt: request.prompt, n: 1, size: request.size ?? route.image_default_size };
-  if (route.image_quality) body.quality = route.image_quality;
+  const body = { model: route.upstreamModel, prompt: request.prompt, n: 1, size: quote.size };
+  if (quote.quality) body.quality = quote.quality;
   if (route.image_response_format) body.response_format = route.image_response_format;
   if (route.image_output_format) body.output_format = route.image_output_format;
   if (route.image_provider_profile === "conifer") {
@@ -143,7 +262,7 @@ export function imageUpstreamRequest(route, request, secret) {
     // This is upstream dedupe only. Entry must own durable pre-dispatch claim
     // and not replay on unknown outcomes (Conifer may reject large replays).
     headers["Idempotency-Key"] = operationHash(request.operationId);
-    headers["x-conifer-max-cost-nanousd"] = String(usdToMicros(route.provider_max_cost_usd) * 1000);
+    headers["x-conifer-max-cost-nanousd"] = String(quote.providerBudgetMicros * 1000);
   }
   return { url: route.upstreamBaseURL.replace(/\/$/, "") + "/images/generations", headers, body };
 }
@@ -209,7 +328,7 @@ export function validPngBase64(value, size) {
     const length = bytes.readUInt32BE(offset);
     const end = offset + 12 + length;
     if (end > bytes.length) return false;
-    const type = bytes.toString("ascii", offset + 4, offset + 8);
+    const type = bytes.toString("latin1", offset + 4, offset + 8);
     if (!/^[A-Za-z]{4}$/.test(type) || crc32(bytes, offset + 4, end - 4) !== bytes.readUInt32BE(end - 4)) return false;
     if (count === 1) {
       if (type !== "IHDR" || length !== 13) return false;
@@ -246,17 +365,27 @@ export function validPngBase64(value, size) {
   return false;
 }
 
-export function normalizeImageResponse(body, route, request, requestId, now = Date.now(), maxBase64Chars = Math.ceil(MAX_PNG_BYTES / 3) * 4) {
+export function normalizeImageResponse(body, route, request, requestId, now = Date.now(), maxBase64Chars = Math.ceil(MAX_PNG_BYTES / 3) * 4, quote = resolveImageQuote(route, request)) {
+  if (quote.error) return null;
   if (!object(body) || !Array.isArray(body.data) || body.data.length !== 1 || !object(body.data[0])) return null;
+  // Providers need not echo every request field, but explicit response
+  // contradictions must not turn a low-quality/other-model result into a
+  // high-quality priced receipt. Conifer model attestation is separate and
+  // canonical (provider-native body model may be a versioned alias).
+  if (body.quality !== undefined && quote.quality !== null && body.quality !== quote.quality) return null;
+  if (body.size !== undefined && body.size !== quote.size) return null;
+  if (body.output_format !== undefined && body.output_format !== "png") return null;
+  if (route.image_provider_profile !== "conifer" && body.model !== undefined && body.model !== route.upstreamModel) return null;
   const b64 = body.data[0].b64_json;
-  if (typeof b64 !== "string" || b64.length > maxBase64Chars || !validPngBase64(b64, request.size ?? route.image_default_size)) return null;
+  if (typeof b64 !== "string" || b64.length > maxBase64Chars || !validPngBase64(b64, quote.size)) return null;
   return {
     id: requestId,
     operation_id: request.operationId,
     model: request.model,
     created: Math.floor(now / 1000),
     data: [{ b64_json: b64 }],
-    usage: { images: 1, cost_usd: usdToMicros(route.cost.image) / 1_000_000 },
+    ...(quote.version ? { size: quote.size, quality: quote.quality, image_quote_version: quote.version } : {}),
+    usage: { images: 1, cost_usd: quote.tariffMicros / 1_000_000 },
   };
 }
 
@@ -265,7 +394,7 @@ export function normalizeImageResponse(body, route, request, requestId, now = Da
 // the documented router.cost_nanousd body is then accepted only when its
 // served catalog model matches the request. Conflicting evidence is unknown.
 const parseNano = value => Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000_000_000 ? value : null;
-export function coniferEvidence(response, route, body) {
+export function coniferEvidence(response, route, body, quote) {
   if (route.image_provider_profile !== "conifer") return { requestId: null, costNano: null, incompatible: false };
   const raw = response.headers.get("x-conifer-cost-nanousd");
   const headerCost = typeof raw === "string" && /^\d{1,13}$/.test(raw) ? parseNano(Number(raw)) : null;
@@ -279,7 +408,8 @@ export function coniferEvidence(response, route, body) {
   const bodyCost = served === route.upstreamModel ? parseNano(body?.router?.cost_nanousd) : null;
   const conflictingCost = headerCost !== null && bodyCost !== null && headerCost !== bodyCost;
   const costNano = replay || incompatibleModel || conflictingCost ? null : headerCost ?? bodyCost;
-  const capViolation = costNano !== null && costNano > usdToMicros(route.provider_max_cost_usd) * 1000;
+  const budget = quote?.providerBudgetMicros ?? usdToMicros(route.provider_max_cost_usd);
+  const capViolation = budget === null || (costNano !== null && costNano > budget * 1000);
   const rawId = response.headers.get("x-conifer-request-id");
   const requestId = typeof rawId === "string" && /^req_[0-9A-HJKMNP-TV-Z]{26}$/i.test(rawId) ? rawId : null;
   const verified = requestId !== null && (namedModel === route.upstreamModel || legacyModel === route.upstreamModel || served === route.upstreamModel);

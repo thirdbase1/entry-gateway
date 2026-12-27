@@ -14,9 +14,21 @@ function queryFor(signal) {
   return neon(connection, { fetchOptions: { signal: signal ? AbortSignal.any([signal, timeout]) : timeout } });
 }
 
-export async function claimImageOperation({ operationId, requestId, model, tariffMicros, signal }) {
+export async function claimImageOperation({ operationId, requestId, model, tariffMicros, signal, quote }) {
   const sql = queryFor(signal);
-  const rows = await sql`
+  // Matrix deployments require migration 0002; a missing column fails
+  // closed. Legacy fixed-route clients retain the old SQL contract and never
+  // invent a version for historical claims.
+  const rows = quote?.version ? await sql`
+    INSERT INTO gw_image_operations (
+      operation_hash, request_id, model_id, tariff_microusd, image_size,
+      image_quality, quote_version, provider_budget_microusd, provider_budget_basis
+    )
+    VALUES (${operationHash(operationId)}, ${requestId}, ${model}, ${tariffMicros},
+      ${quote.size}, ${quote.quality}, ${quote.version}, ${quote.providerBudgetMicros}, ${quote.providerBudgetBasis})
+    ON CONFLICT (operation_hash) DO NOTHING
+    RETURNING request_id
+  ` : await sql`
     INSERT INTO gw_image_operations (operation_hash, request_id, model_id, tariff_microusd)
     VALUES (${operationHash(operationId)}, ${requestId}, ${model}, ${tariffMicros})
     ON CONFLICT (operation_hash) DO NOTHING

@@ -27,9 +27,9 @@ import { validateStartupConfig } from "./config-validation.js";
 import { applyTimeTier, nextPricingBoundaryMs, scheduleOfRoute, tierNameOf } from "./pricing-schedule.js";
 import { aggregateReasoningMetadata, applyReasoningConfig } from "./reasoning.js";
 import {
-  IMAGE_PROTOCOL, parseImageRoutes, imageCatalogEntry, parseImageRequest,
+  IMAGE_PROTOCOL, parseImageRoutes, imageCatalogEntry, parseImageRequest, resolveImageQuote,
   imageUpstreamRequest, readLimitedImageResponse, normalizeImageResponse,
-  usdToMicros, coniferEvidence,
+  coniferEvidence,
 } from "./image-routes.js";
 import { imageStoreConfigured, claimImageOperation, settleImageOperation } from "./image-operation-store.js";
 
@@ -2057,10 +2057,13 @@ async function handleImageGeneration(req, res) {
   if (!request) return imageError(res, 400, "invalid_image_request", "Invalid image generation request.");
   const route = enabledImageRoutes().find(route => route.id === request.model);
   if (!route) return imageUnavailable(res);
-  const tariffMicros = usdToMicros(route.cost.image);
-  if (tariffMicros === null) return imageUnavailable(res);
-  if (request.maxMicros !== tariffMicros) return imageError(res, 409, "image_price_changed", "Image generation price changed. Please try a new request.");
-  if (request.size && !route.image_sizes.includes(request.size)) return imageError(res, 400, "unsupported_image_size", "The selected image size is unavailable.");
+  const quote = resolveImageQuote(route, request);
+  if (quote.error === "image_price_changed") return imageError(res, 409, "image_price_changed", "Image generation price changed. Please try a new request.");
+  if (quote.error === "unsupported_image_size") return imageError(res, 400, "unsupported_image_size", "The selected image size is unavailable.");
+  if (quote.error === "unsupported_image_quality") return imageError(res, 400, "unsupported_image_quality", "The selected image quality is unavailable.");
+  if (quote.error === "unsupported_image_tariff") return imageError(res, 400, "unsupported_image_tariff", "The selected image size and quality combination is unavailable.");
+  if (quote.error || quote.tariffMicros === null || quote.providerBudgetMicros === null) return imageUnavailable(res);
+  const tariffMicros = quote.tariffMicros;
   const key = process.env[route.upstreamApiKeyEnv];
   if (!key || !imageUpstreamAllowed(route)) return imageUnavailable(res);
 
@@ -2081,7 +2084,7 @@ async function handleImageGeneration(req, res) {
     if (await isCircuitOpen(breakerId, model, breakerRequestOptions(res))) return imageUnavailable(res);
     if (abort.isAborted()) return imageUnavailable(res);
     try {
-      claimed = await claimImageOperation({ operationId: request.operationId, requestId: id, model, tariffMicros, signal: abort.signal });
+      claimed = await claimImageOperation({ operationId: request.operationId, requestId: id, model, tariffMicros, signal: abort.signal, quote });
     } catch {
       // The insert may have committed despite a lost acknowledgment.
       // No outbound call/alternative claim follows an uncertain insert.
@@ -2090,7 +2093,7 @@ async function handleImageGeneration(req, res) {
     }
     if (!claimed) return imageError(res, 409, "image_operation_already_claimed", "This image generation request cannot be replayed.");
     if (abort.isAborted()) return imageUnavailable(res);
-    const upstream = imageUpstreamRequest(route, request, key);
+    const upstream = imageUpstreamRequest(route, request, key, quote);
     lease = beginActiveLease("requests", id);
     defer(lease.then(() => scheduleWindowFlush()));
     // Exactly ONE outbound attempt; no redirects, retries or fallback model,
@@ -2104,18 +2107,18 @@ async function handleImageGeneration(req, res) {
       signal: abort.signal, redirect: "manual",
     });
     status = response.status;
-    evidence = coniferEvidence(response, route);
+    evidence = coniferEvidence(response, route, undefined, quote);
     if (!response.ok) {
       if (response.body) void response.body.cancel().catch(() => {});
       failureKind = "provider_rejected";
       return imageFailed(res);
     }
     const body = await readLimitedImageResponse(response, () => abort.isAborted());
-    evidence = coniferEvidence(response, route, body);
+    evidence = coniferEvidence(response, route, body, quote);
     // Vercel's non-streamed function response body ceiling is 4.5 MB;
     // keep JSON well below it rather than settle an undeliverable receipt.
     const maxBase64Chars = process.env.VERCEL && !IS_WORKERS ? 4_000_000 : undefined;
-    const result = evidence.incompatible ? null : normalizeImageResponse(body, route, request, id, Date.now(), maxBase64Chars);
+    const result = evidence.incompatible ? null : normalizeImageResponse(body, route, request, id, Date.now(), maxBase64Chars, quote);
     if (!result) {
       failureKind = "invalid_image_response";
       return imageFailed(res);
@@ -2150,7 +2153,7 @@ async function handleImageGeneration(req, res) {
       // budget estimate for every dispatched attempt (including uncertainty).
       // Do NOT count retail customer tariff as provider spend.
       const estimatedCost = evidence?.costNano != null ? evidence.costNano / 1_000_000_000
-        : route.image_provider_profile === "conifer" ? route.provider_max_cost_usd : route.estimated_provider_cost_usd;
+         : quote.providerBudgetMicros / 1_000_000;
       recordRequest(provider, model, countedStatus, Date.now() - started, null, null, estimatedCost, false);
       if (valid) defer(recordBreakerSuccess(breakerId, model));
       else if (aborted !== "client" && (status === 0 || status >= 500 || status === 429 || status === 200)) {
@@ -2161,7 +2164,8 @@ async function handleImageGeneration(req, res) {
         upstreamStatus: status || null, latencyMs: Date.now() - started,
         images: valid ? 1 : 0, estimatedCost,
         estimatedCostBasis: evidence?.costNano != null ? "provider_receipt"
-          : route.image_provider_profile === "conifer" ? "provider_cap_budget_estimate" : "configured_provider_estimate",
+          : quote.providerBudgetBasis === "cap" ? "provider_cap_budget_estimate" : "configured_provider_estimate",
+        imageSize: quote.size, imageQuality: quote.quality ?? undefined, imageQuoteVersion: quote.version ?? undefined,
         validProviderImage: valid, successResponse,
         providerRequestId: evidence?.requestId ?? undefined,
         receiptSettled: settled, failureKind });
@@ -2433,9 +2437,11 @@ app.get("/v1/debug/routes", metricsAuth, (_req, res) => {
       upstreamApiKeyEnv: r.upstreamApiKeyEnv,
       priority: r.priority ?? 100,
       enabled: r.protocol === IMAGE_PROTOCOL ? enabledImageRoutes().some(route => route.id === r.id) : r.enabled !== false,
-      cost: r.cost,
+      cost: r.protocol === IMAGE_PROTOCOL ? imageCatalogEntry(r).cost : r.cost,
       ...(r.protocol === IMAGE_PROTOCOL ? {
-        image_sizes: r.image_sizes, image_default_size: r.image_default_size,
+        image_sizes: imageCatalogEntry(r).image_sizes, image_default_size: r.image_default_size,
+        image_default_quality: r.image_default_quality, image_tariffs: r.image_tariffs,
+        image_quote_version: imageCatalogEntry(r).image_quote_version,
         image_quality: r.image_quality, image_output_estimates_usd: r.image_output_estimates_usd,
         provider_max_cost_usd: r.provider_max_cost_usd, estimated_provider_cost_usd: r.estimated_provider_cost_usd, image_provider_profile: r.image_provider_profile,
       } : {}),

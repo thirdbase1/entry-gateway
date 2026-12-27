@@ -7,7 +7,7 @@ import { neonConfig } from "@neondatabase/serverless";
 import {
   IMAGE_PROTOCOL, parseImageRoutes, imageRouteProblem, imageCatalogEntry,
   parseImageRequest, imageUpstreamRequest, usdToMicros, normalizeImageResponse,
-  readLimitedImageResponse, validPngBase64, coniferEvidence,
+  readLimitedImageResponse, validPngBase64, coniferEvidence, imageQuoteVersion, resolveImageQuote,
 } from "./image-routes.js";
 import { operationHash } from "./image-operation-store.js";
 
@@ -22,6 +22,17 @@ const CONFIG = {
 const CONIFER = { ...CONFIG, id: "conifer-fixture", provider: "conifer",
   upstreamBaseURL: "https://gateway-api.conifer.build/v1", image_provider_profile: "conifer",
   provider_max_cost_usd: 0.04, estimated_provider_cost_usd: undefined };
+const MATRIX = {
+  ...CONIFER, id: "matrix-fixture", cost: undefined, image_sizes: undefined,
+  image_quality: undefined, provider_max_cost_usd: undefined,
+  image_default_quality: "low",
+  image_tariffs: [
+    { size: "1x1", quality: "low", retail_cost_usd: .025, provider_max_cost_usd: .03, image_output_estimate_usd: .01992 },
+    { size: "1x1", quality: "high", retail_cost_usd: .05, provider_max_cost_usd: .05, image_output_estimate_usd: .04 },
+    { size: "2x1", quality: "medium", retail_cost_usd: .04, provider_max_cost_usd: .045 },
+  ],
+};
+const matrixVersion = imageQuoteVersion(MATRIX);
 function fixtureCrc32(bytes) {
   let crc = 0xffffffff;
   for (const byte of bytes) {
@@ -56,9 +67,11 @@ test("model config and quote are explicit and fail closed", () => {
   assert.deepEqual(examples.map(route => route.id), ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]);
   for (const example of examples) {
     assert.equal(example.enabled, false);
-    assert.equal(example.cost.image, .03);
-    assert.equal(example.provider_max_cost_usd, .03);
-    assert.equal(example.image_output_estimates_usd["1536x1024"], .01992);
+    assert.equal(imageCatalogEntry(example).cost.image, .03);
+    assert.equal(example.image_tariffs.length, 9);
+    const lowLand = example.image_tariffs.find(row => row.size === "1536x1024" && row.quality === "low");
+    assert.equal(lowLand.image_output_estimate_usd, .01992);
+    assert.equal(lowLand.provider_max_cost_usd, .025);
     assert.equal(imageRouteProblem(example), null);
   }
   for (const patch of [
@@ -82,7 +95,7 @@ test("model config and quote are explicit and fail closed", () => {
   assert.equal(usdToMicros(Infinity), null);
   for (const invalid of [
     { n: 2 }, { prompt: " " }, { max_cost_usd: undefined }, { max_cost_usd: "0.1" },
-    { stream: true }, { model: {} }, { url: "https://attacker" }, { quality: "high" },
+    { stream: true }, { model: {} }, { url: "https://attacker" }, { quality: "unsupported" }, { image_quote_version: "bad" },
     { response_format: "url" }, { size: "auto" }, { prompt: "x".repeat(17_000) },
   ]) assert.equal(parseImageRequest({ ...request, ...invalid }, operationId(1)), null, JSON.stringify(Object.keys(invalid)));
   assert.equal(parseImageRequest(request, undefined), null);
@@ -98,6 +111,74 @@ test("model config and quote are explicit and fail closed", () => {
   assert.equal(upstream.body.quality, "low");
   assert.equal(upstream.body.output_format, "png");
   assert.equal(imageUpstreamRequest(CONFIG, parsed, "fake").headers["Idempotency-Key"], undefined);
+});
+
+test("versioned sparse quality matrix: exact authorization, cap, receipt and compatibility", () => {
+  assert.equal(imageRouteProblem(MATRIX), null);
+  assert.match(matrixVersion, /^[a-f0-9]{64}$/);
+  assert.equal(imageQuoteVersion({ ...MATRIX, image_tariffs: [...MATRIX.image_tariffs].reverse() }), matrixVersion, "row order does not invalidate quote");
+  for (const patch of [
+    { upstreamModel: "different-provider-model" }, { image_default_quality: "high" },
+    { image_tariffs: MATRIX.image_tariffs.map(row => row.quality === "high" ? { ...row, provider_max_cost_usd: .06 } : row) },
+    { image_tariffs: MATRIX.image_tariffs.map(row => row.quality === "high" ? { ...row, retail_cost_usd: .06 } : row) },
+  ]) assert.notEqual(imageQuoteVersion({ ...MATRIX, ...patch }), matrixVersion, "changed private/public quote policy invalidates stale authorization");
+  for (const patch of [
+    { image_quality: "low" }, { provider_max_cost_usd: .03 }, { estimated_provider_cost_usd: .02 },
+    { image_output_estimates_usd: {} }, { image_default_quality: "medium" }, { image_default_size: "3x3" },
+    { image_sizes: ["1x1"] }, { cost: { image: .02 } }, { image_tariffs: [] },
+    { image_tariffs: [...MATRIX.image_tariffs, MATRIX.image_tariffs[0]] },
+    { image_tariffs: MATRIX.image_tariffs.map(row => ({ ...row, quality: "auto" })) },
+    { image_tariffs: MATRIX.image_tariffs.map(row => ({ ...row, provider_max_cost_usd: undefined })) },
+    { image_tariffs: MATRIX.image_tariffs.map(row => ({ ...row, retail_cost_usd: 0 })) },
+    { image_tariffs: MATRIX.image_tariffs.map(row => ({ ...row, image_output_estimate_usd: .07 })) },
+    { image_tariffs: MATRIX.image_tariffs.map(row => ({ ...row, estimated_provider_cost_usd: .02 })) },
+    { image_tariffs: MATRIX.image_tariffs.map(row => ({ ...row, upstreamModel: "injected" })) },
+  ]) assert.notEqual(imageRouteProblem({ ...MATRIX, ...patch }), null);
+  const generic = { ...MATRIX, provider: "fixture", image_provider_profile: undefined,
+    upstreamBaseURL: "https://image-provider.invalid/v1",
+    image_tariffs: MATRIX.image_tariffs.map(({ provider_max_cost_usd, ...row }) => ({ ...row, estimated_provider_cost_usd: provider_max_cost_usd })) };
+  assert.equal(imageRouteProblem(generic), null);
+  const entry = imageCatalogEntry(MATRIX);
+  assert.deepEqual(entry.cost, { image: .025 });
+  assert.equal(entry.image_quote_version, matrixVersion);
+  assert.equal(entry.image_default_quality, "low");
+  assert.equal(entry.image_tariffs.length, 3);
+  assert.doesNotMatch(JSON.stringify(entry), /provider_max_cost|image_output_estimate|IMAGE_FIXTURE_KEY|gateway-api/);
+  const base = { ...request, model: MATRIX.id, image_quote_version: matrixVersion, max_cost_usd: .025 };
+  const defaultRequest = parseImageRequest(base, operationId(20));
+  assert.deepEqual(resolveImageQuote(MATRIX, defaultRequest), {
+    size: "1x1", quality: "low", tariffMicros: 25000, version: matrixVersion,
+    providerBudgetMicros: 30000, providerBudgetBasis: "cap",
+  });
+  for (const patch of [
+    { image_quote_version: undefined }, { image_quote_version: "a".repeat(64) },
+    { max_cost_usd: .024 }, { max_cost_usd: .026 },
+  ]) assert.equal(resolveImageQuote(MATRIX, parseImageRequest({ ...base, ...patch }, operationId(21))).error, "image_price_changed");
+  for (const patch of [{ size: "2x1" }, { quality: "medium" }, { size: "2x1", quality: "high" }]) {
+    assert.equal(resolveImageQuote(MATRIX, parseImageRequest({ ...base, ...patch }, operationId(21))).error, "unsupported_image_tariff");
+  }
+  const highRequest = parseImageRequest({ ...base, quality: "high", max_cost_usd: .05 }, operationId(22));
+  const high = resolveImageQuote(MATRIX, highRequest);
+  assert.equal(high.quality, "high"); assert.equal(high.tariffMicros, 50000); assert.equal(high.providerBudgetMicros, 50000);
+  const outbound = imageUpstreamRequest(MATRIX, highRequest, "fake", high);
+  assert.equal(outbound.body.quality, "high");
+  assert.equal(outbound.body.size, "1x1");
+  assert.equal(outbound.body.image_quote_version, undefined);
+  assert.equal(outbound.headers["x-conifer-max-cost-nanousd"], "50000000");
+  const response = Response.json({}, { headers: { "x-conifer-cost-nanousd": "40000000", "x-conifer-request-id": "req_01ARZ3NDEKTSV4RRFFQ69G5FAV", "x-conifer-model": MATRIX.upstreamModel } });
+  assert.equal(coniferEvidence(response, MATRIX, {}, high).incompatible, false);
+  assert.equal(coniferEvidence(response, MATRIX, {}, resolveImageQuote(MATRIX, defaultRequest)).incompatible, true);
+  const receipt = normalizeImageResponse({ data: [{ b64_json: validImage }], usage: { images: 999, cost_usd: 100 } }, MATRIX, highRequest, "receipt", 1000);
+  assert.equal(receipt.quality, "high");
+  assert.equal(receipt.size, "1x1");
+  assert.equal(receipt.image_quote_version, matrixVersion);
+  assert.deepEqual(receipt.usage, { images: 1, cost_usd: .05 });
+  for (const contradictory of [{ quality: "low" }, { size: "2x1" }, { output_format: "jpeg" }]) {
+    assert.equal(normalizeImageResponse({ data: [{ b64_json: validImage }], ...contradictory }, MATRIX, highRequest, "receipt"), null);
+  }
+  assert.equal(normalizeImageResponse({ data: [{ b64_json: validImage }], model: "other-model" }, CONFIG, parseImageRequest(request, operationId(1)), "receipt"), null);
+  assert.equal(resolveImageQuote(CONFIG, parseImageRequest({ ...request, quality: "high" }, operationId(22))).error, "unsupported_image_quality");
+  assert.equal(resolveImageQuote(CONFIG, parseImageRequest({ ...request, quality: "low" }, operationId(22))).error, undefined);
 });
 
 test("bounded structural output validation and fixed usage", async () => {
@@ -156,7 +237,7 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
   const priorFetch = globalThis.fetch;
   const priorNeonFetch = neonConfig.fetchFunction;
   const rows = new Map();
-  let databaseMode = "ok", upstreamMode = "ok", upstreamCalls = 0, sent = [], dbQueries = 0;
+  let databaseMode = "ok", upstreamMode = "ok", upstreamCalls = 0, sent = [], sentHeaders = [], dbQueries = 0;
   let pg;
   if (process.env.ENTRY_GATEWAY_IMAGE_TEST_PG_MODULE && process.env.ENTRY_GATEWAY_IMAGE_TEST_PG_URL) {
     // Explicitly opt-in to a local-only disposable PostgreSQL fixture.
@@ -167,6 +248,9 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     pg = new Pool({ connectionString: db.href });
     const { readFile } = await import("node:fs/promises");
     await pg.query(await readFile(new URL("./migrations/0001-image-operation-fence.sql", import.meta.url), "utf8"));
+    const quoteMigration = await readFile(new URL("./migrations/0002-image-operation-quote.sql", import.meta.url), "utf8");
+    await pg.query(quoteMigration);
+    await pg.query(quoteMigration); // repeat should be safe
   }
   const neonResponse = result => Response.json({
     command: "INSERT", fields: [{ name: "request_id", dataTypeID: 25 }],
@@ -185,9 +269,9 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     if (pg) {
       result = (await pg.query(query, params)).rows;
     } else if (insert) {
-      const [hash, id, model, tariff] = params;
+      const [hash, id, model, tariff, size, quality, quoteVersion, providerBudget, budgetBasis] = params;
       assert.equal(hash.length, 64);
-      if (!rows.has(hash)) { rows.set(hash, { id, model, tariff, state: "dispatched" }); result = [{ request_id: id }]; }
+      if (!rows.has(hash)) { rows.set(hash, { id, model, tariff, size, quality, quoteVersion, providerBudget, budgetBasis, state: "dispatched" }); result = [{ request_id: id }]; }
     } else {
       const [state, providerId, costNano, hash, id] = params;
       const row = rows.get(hash);
@@ -204,7 +288,7 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     assert.ok(init.signal instanceof AbortSignal);
     assert.equal(init.headers.Authorization, "Bearer fake-upstream-key");
     const body = JSON.parse(init.body);
-    sent.push(body);
+    sent.push(body); sentHeaders.push(init.headers);
     if (upstreamMode === "redirect") return new Response(null, { status: 302, headers: { location: "https://attacker.invalid/redirect" } });
     if (upstreamMode === "status") return new Response("Missing API key very-private-secret", { status: 503 });
     if (upstreamMode === "url") return Response.json({ data: [{ url: "https://attacker.invalid/image" }] });
@@ -213,12 +297,12 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
       init.signal.addEventListener("abort", () => reject(new Error("timeout private")), { once: true });
     });
     const headers = target.includes("conifer") ? {
-      "x-conifer-cost-nanousd": "22000111",
+      "x-conifer-cost-nanousd": upstreamMode === "cap-violation" ? "40000000" : "22000111",
       "x-conifer-request-id": "req_01ARZ3NDEKTSV4RRFFQ69G5FAV",
       "x-conifer-model": body.model,
     } : {};
     return Response.json({ data: [{ b64_json: png(...body.size.split("x").map(Number)).toString("base64") }],
-      usage: { cost_usd: 1000, images: 999 } }, { headers });
+      usage: { cost_usd: 1000, images: 999 }, ...(upstreamMode === "quality-mismatch" ? { quality: "low" } : {}) }, { headers });
   };
   Object.assign(process.env, {
     VERCEL: "1", GATEWAY_API_KEYS: GW_KEY, MODEL_DISCOVERY_JSON: "[]", REQUEST_LOG: "false",
@@ -226,7 +310,7 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     UPSTREAM_HOST_ALLOWLIST: "image-provider.invalid,gateway-api.conifer.build,text.invalid",
     GATEWAY_IMAGE_DATABASE_URL: "postgresql://fake:fake@image-db.invalid/db",
     IMAGE_MODEL_ROUTES_JSON: JSON.stringify([
-      CONFIG, CONIFER,
+      CONFIG, CONIFER, MATRIX,
       { ...CONFIG, id: "alt-image", upstreamBaseURL: "https://image-provider.invalid/v1" },
       { ...CONFIG, id: "redirect-image" },
       { ...CONFIG, id: "disabled-image", enabled: false },
@@ -252,6 +336,7 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     let models = await catalog();
     assert.equal(models.find(m => m.id === CONFIG.id).modelType, "image");
     assert.deepEqual(models.find(m => m.id === CONIFER.id).cost, { image: .01992 });
+    assert.deepEqual(models.find(m => m.id === MATRIX.id), imageCatalogEntry(MATRIX));
     assert.equal(models.filter(m => m.id === "collision").length, 1);
     assert.equal(models.find(m => m.id === "collision").modelType, undefined);
     assert.ok(!models.some(m => ["untrusted-image-discovery", "disabled-image", "missing-provider-key"].includes(m.id)));
@@ -267,6 +352,12 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     assert.equal((await post({ ...request, model: "missing-provider-key" }, operationId(0))).status, 503);
     assert.equal((await post({ ...request, model: "text-model" }, operationId(0))).status, 503);
     assert.equal((await post({ ...request, prompt: "x".repeat(33_000) }, operationId(0))).status, 413);
+    const matrixBody = { ...request, model: MATRIX.id, max_cost_usd: .025, image_quote_version: matrixVersion };
+    assert.equal((await post({ ...matrixBody, image_quote_version: undefined }, operationId(0))).status, 409);
+    assert.equal((await post({ ...matrixBody, image_quote_version: "f".repeat(64) }, operationId(0))).status, 409);
+    assert.equal((await post({ ...matrixBody, quality: "high" }, operationId(0))).status, 409);
+    assert.equal((await post({ ...matrixBody, size: "2x1" }, operationId(0))).status, 400);
+    assert.equal((await post({ ...matrixBody, size: "2x1", quality: "high", max_cost_usd: .05 }, operationId(0))).status, 400);
     assert.equal(upstreamCalls, 0);
     assert.equal(dbQueries, 0);
 
@@ -324,6 +415,34 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     assert.equal((await post({ ...request, model: "redirect-image" }, operationId(10))).status, 502);
     assert.equal((await post({ ...request, model: "redirect-image" }, operationId(10))).status, 409);
     assert.equal(upstreamCalls, 8, "redirect response must never lead to another request");
+    upstreamMode = "ok";
+    const highResponse = await post({ ...matrixBody, quality: "high", max_cost_usd: .05 }, operationId(11));
+    assert.equal(highResponse.status, 200);
+    const highReceipt = await highResponse.json();
+    assert.equal(highReceipt.model, MATRIX.id);
+    assert.equal(highReceipt.id, highResponse.headers.get("x-gateway-request-id"));
+    assert.equal(highReceipt.operation_id, operationId(11));
+    assert.equal(highReceipt.image_quote_version, matrixVersion);
+    assert.equal(highReceipt.size, "1x1");
+    assert.equal(highReceipt.quality, "high");
+    assert.deepEqual(highReceipt.usage, { images: 1, cost_usd: .05 });
+    assert.equal(sent.at(-1).quality, "high");
+    assert.equal(sentHeaders.at(-1)["x-conifer-max-cost-nanousd"], "50000000");
+    assert.equal((await post(matrixBody, operationId(11))).status, 409, "quality change may not replay a paid operation");
+    const defaultResponse = await post(matrixBody, operationId(12));
+    assert.equal(defaultResponse.status, 200);
+    const defaultReceipt = await defaultResponse.json();
+    assert.equal(defaultReceipt.quality, "low");
+    assert.equal(defaultReceipt.size, "1x1");
+    assert.equal(defaultReceipt.usage.cost_usd, .025);
+    assert.equal(sentHeaders.at(-1)["x-conifer-max-cost-nanousd"], "30000000");
+    upstreamMode = "cap-violation";
+    assert.equal((await post(matrixBody, operationId(13))).status, 502);
+    assert.equal((await post({ ...matrixBody, quality: "high", max_cost_usd: .05 }, operationId(13))).status, 409);
+    upstreamMode = "quality-mismatch";
+    assert.equal((await post({ ...matrixBody, quality: "high", max_cost_usd: .05 }, operationId(14))).status, 502);
+    assert.equal((await post(matrixBody, operationId(14))).status, 409);
+    assert.equal(upstreamCalls, 12);
     const { getMetricsSnapshot } = await import("./metrics-store.js");
     const metrics = await getMetricsSnapshot(["fixture","conifer"], [CONFIG.id, CONIFER.id]);
     assert.equal(metrics.byModel[CONIFER.id].estimatedSpend, .062);
@@ -333,7 +452,17 @@ test("image API gate, catalog separation, atomic claim, settlement and no paid r
     assert.equal(metrics.byModel[CONFIG.id].requests5xx, 2);
     if (pg) {
       const result = await pg.query("SELECT state, count(*)::int AS count FROM gw_image_operations GROUP BY state ORDER BY state");
-      assert.equal(result.rows.reduce((n, row) => n + row.count, 0), 9);
+      assert.equal(result.rows.reduce((n, row) => n + row.count, 0), 13);
+      const selected = await pg.query("SELECT image_size, image_quality, quote_version, tariff_microusd::int AS tariff, provider_budget_microusd::int AS budget, provider_budget_basis FROM gw_image_operations WHERE operation_hash = $1", [operationHash(operationId(11))]);
+      assert.deepEqual(selected.rows, [{ image_size: "1x1", image_quality: "high", quote_version: matrixVersion, tariff: 50000, budget: 50000, provider_budget_basis: "cap" }]);
+    } else {
+      const selected = rows.get(operationHash(operationId(11)));
+      assert.equal(selected.size, "1x1");
+      assert.equal(selected.quality, "high");
+      assert.equal(selected.quoteVersion, matrixVersion);
+      assert.equal(Number(selected.tariff), 50000);
+      assert.equal(Number(selected.providerBudget), 50000);
+      assert.equal(selected.budgetBasis, "cap");
     }
   } finally {
     // Permit deferred SQL promise completion before restoring network stubs.

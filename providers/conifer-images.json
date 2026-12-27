@@ -8,19 +8,76 @@
     "upstreamModel": "gpt-image-2.6-flare",
     "upstreamApiKeyEnv": "CONIFER_API_KEY",
     "enabled": false,
-    "cost": { "image": 0.03 },
-    "image_sizes": ["1024x1024", "1536x1024", "1024x1536"],
     "image_default_size": "1024x1024",
-    "image_quality": "low",
+    "image_default_quality": "low",
     "image_output_format": "png",
-    "image_output_estimates_usd": {
-      "1024x1024": 0.02472,
-      "1536x1024": 0.01992,
-      "1024x1536": 0.01992
-    },
     "image_provider_profile": "conifer",
-    "provider_max_cost_usd": 0.03,
-    "timeoutMs": 120000
+    "timeoutMs": 120000,
+    "image_tariffs": [
+      {
+        "size": "1024x1024",
+        "quality": "low",
+        "retail_cost_usd": 0.03,
+        "provider_max_cost_usd": 0.03,
+        "image_output_estimate_usd": 0.02472
+      },
+      {
+        "size": "1536x1024",
+        "quality": "low",
+        "retail_cost_usd": 0.025,
+        "provider_max_cost_usd": 0.025,
+        "image_output_estimate_usd": 0.01992
+      },
+      {
+        "size": "1024x1536",
+        "quality": "low",
+        "retail_cost_usd": 0.025,
+        "provider_max_cost_usd": 0.025,
+        "image_output_estimate_usd": 0.01992
+      },
+      {
+        "size": "1024x1024",
+        "quality": "medium",
+        "retail_cost_usd": 0.05,
+        "provider_max_cost_usd": 0.05,
+        "image_output_estimate_usd": 0.04347
+      },
+      {
+        "size": "1536x1024",
+        "quality": "medium",
+        "retail_cost_usd": 0.04,
+        "provider_max_cost_usd": 0.04,
+        "image_output_estimate_usd": 0.03396
+      },
+      {
+        "size": "1024x1536",
+        "quality": "medium",
+        "retail_cost_usd": 0.04,
+        "provider_max_cost_usd": 0.04,
+        "image_output_estimate_usd": 0.03396
+      },
+      {
+        "size": "1024x1024",
+        "quality": "high",
+        "retail_cost_usd": 0.06,
+        "provider_max_cost_usd": 0.06,
+        "image_output_estimate_usd": 0.05274
+      },
+      {
+        "size": "1536x1024",
+        "quality": "high",
+        "retail_cost_usd": 0.05,
+        "provider_max_cost_usd": 0.05,
+        "image_output_estimate_usd": 0.04059
+      },
+      {
+        "size": "1024x1536",
+        "quality": "high",
+        "retail_cost_usd": 0.05,
+        "provider_max_cost_usd": 0.05,
+        "image_output_estimate_usd": 0.04059
+      }
+    ]
   },
   {
     "id": "gpt-image-2.6-sunburst",
@@ -31,18 +88,75 @@
     "upstreamModel": "gpt-image-2.6-sunburst",
     "upstreamApiKeyEnv": "CONIFER_API_KEY",
     "enabled": false,
-    "cost": { "image": 0.03 },
-    "image_sizes": ["1024x1024", "1536x1024", "1024x1536"],
     "image_default_size": "1024x1024",
-    "image_quality": "low",
+    "image_default_quality": "low",
     "image_output_format": "png",
-    "image_output_estimates_usd": {
-      "1024x1024": 0.02472,
-      "1536x1024": 0.01992,
-      "1024x1536": 0.01992
-    },
     "image_provider_profile": "conifer",
-    "provider_max_cost_usd": 0.03,
-    "timeoutMs": 120000
+    "timeoutMs": 120000,
+    "image_tariffs": [
+      {
+        "size": "1024x1024",
+        "quality": "low",
+        "retail_cost_usd": 0.03,
+        "provider_max_cost_usd": 0.03,
+        "image_output_estimate_usd": 0.02472
+      },
+      {
+        "size": "1536x1024",
+        "quality": "low",
+        "retail_cost_usd": 0.025,
+        "provider_max_cost_usd": 0.025,
+        "image_output_estimate_usd": 0.01992
+      },
+      {
+        "size": "1024x1536",
+        "quality": "low",
+        "retail_cost_usd": 0.025,
+        "provider_max_cost_usd": 0.025,
+        "image_output_estimate_usd": 0.01992
+      },
+      {
+        "size": "1024x1024",
+        "quality": "medium",
+        "retail_cost_usd": 0.05,
+        "provider_max_cost_usd": 0.05,
+        "image_output_estimate_usd": 0.04347
+      },
+      {
+        "size": "1536x1024",
+        "quality": "medium",
+        "retail_cost_usd": 0.04,
+        "provider_max_cost_usd": 0.04,
+        "image_output_estimate_usd": 0.03396
+      },
+      {
+        "size": "1024x1536",
+        "quality": "medium",
+        "retail_cost_usd": 0.04,
+        "provider_max_cost_usd": 0.04,
+        "image_output_estimate_usd": 0.03396
+      },
+      {
+        "size": "1024x1024",
+        "quality": "high",
+        "retail_cost_usd": 0.06,
+        "provider_max_cost_usd": 0.06,
+        "image_output_estimate_usd": 0.05268
+      },
+      {
+        "size": "1536x1024",
+        "quality": "high",
+        "retail_cost_usd": 0.05,
+        "provider_max_cost_usd": 0.05,
+        "image_output_estimate_usd": 0.04116
+      },
+      {
+        "size": "1024x1536",
+        "quality": "high",
+        "retail_cost_usd": 0.05,
+        "provider_max_cost_usd": 0.05,
+        "image_output_estimate_usd": 0.04116
+      }
+    ]
   }
 ]
