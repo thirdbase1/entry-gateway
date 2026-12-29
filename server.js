@@ -37,6 +37,10 @@ import {
 } from "./image-operation-store.js";
 import { DECISION_BODY_LIMIT, isNativeDecisionRoute } from "./decision-routes.js";
 import { createDecisionHandler, decisionCatalogHandler } from "./decision-handler.js";
+import {
+  buildRouteEvidenceRegistry, routeEvidenceForTariff, ROUTE_EVIDENCE_HEADERS,
+  setRouteEvidenceHeaders,
+} from "./route-evidence.js";
 
 
 // Cloudflare Workers detection: on Workers the Node http server is provided
@@ -242,6 +246,7 @@ const FORWARDABLE_RESPONSE_HEADERS = new Set([
 // correlation header plus every credential and cookie carrier.
 const BLOCKED_RESPONSE_HEADERS = new Set([
   "x-gateway-request-id",
+  ...ROUTE_EVIDENCE_HEADERS,
   "set-cookie",
   "authorization",
   "proxy-authorization",
@@ -491,7 +496,7 @@ const allOperationalRoutes = () => {
 // whenever the underlying routes array identity changes (TTL refresh or a
 // discovery update), so config rotation semantics are unchanged. Callers
 // must treat the returned array as read-only (handle() only iterates it).
-let candidateIndexCache = { source: null, index: null };
+let candidateIndexCache = { source: null, index: null, evidence: null };
 function getCandidateIndex() {
   const all = routes();
   if (candidateIndexCache.source === all && candidateIndexCache.index) return candidateIndexCache.index;
@@ -508,7 +513,7 @@ function getCandidateIndex() {
     for (const alias of aliasStrings(r.aliases)) if (alias !== r.id) add(alias, r);
   }
   for (const list of index.values()) list.sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100));
-  candidateIndexCache = { source: all, index };
+  candidateIndexCache = { source: all, index, evidence: buildRouteEvidenceRegistry(all) };
   return index;
 }
 // Cached /v1/models payload, keyed to the same routes() identity. The
@@ -1442,7 +1447,7 @@ function coniferRequestId(provider, headers) {
   return typeof value === "string" && /^req_[A-Za-z0-9]{26}$/.test(value) ? value : undefined;
 }
 
-async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, circuitPrechecked = false, routeIndex = 0) {
+async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, circuitPrechecked = false, routeIndex = 0, evidenceIdentity = null) {
   const key = process.env[r.upstreamApiKeyEnv];
   if (!key) {
     // Config error, not an upstream failure: handle()'s catch skips breaker/
@@ -1496,6 +1501,9 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   }
 
   const started = Date.now();
+  // Pricing follows the request-start regime, exactly like costOf(). An
+  // unannotated/ambiguous route has no evidence and behaves unchanged.
+  const routeEvidence = evidenceForRoute(r, evidenceIdentity, started);
   let ttft = null;
   let firstByteMs = null;
   let firstVisibleMs = null;
@@ -1636,6 +1644,9 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     }
 
     res.status(response.status).set("x-gateway-request-id", id);
+    // Staged until the real response commits. A failed pre-commit attempt
+    // clears these headers before another route can send its own evidence.
+    setRouteEvidenceHeaders(res, routeEvidence);
     for (const [k, v] of response.headers)
       if (forwardableResponseHeader(k))
         res.setHeader(k, v);
@@ -1815,7 +1826,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
 
     if (response.ok) defer(recordBreakerSuccess(breakerId, model));
     recordRequest(provider, model, response.status, latencyMs, ttft, normalizedUsage, estimatedCost, isFallback);
-    log({ requestId: id, model, protocol: p, provider, routeIndex, upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, status: response.status, latencyMs, ttftMs: ttft, firstByteMs, firstVisibleMs, streamTerminal: streamOutcome?.snapshot().terminal, streamFinishReason: streamOutcome?.snapshot().finishReason, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, pricingTier, isFallback });
+    log({ requestId: id, model, protocol: p, provider, routeIndex, ...(routeEvidence ? { routeEvidence } : {}), upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, status: response.status, latencyMs, ttftMs: ttft, firstByteMs, firstVisibleMs, streamTerminal: streamOutcome?.snapshot().terminal, streamFinishReason: streamOutcome?.snapshot().finishReason, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, pricingTier, isFallback });
   } catch (e) {
     // The 5xx/429 branch records the failure before throwing so it can retain
     // the real upstream status. Only network-level failures reach this catch
@@ -1855,9 +1866,9 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // Staged upstream headers must not contaminate fallback/JSON error
     // responses when an attempt failed before writing any bytes.
     if (!res.headersSent) {
-      for (const name of res.getHeaderNames()) if (forwardableResponseHeader(name) || name === "x-upstream-request-id") res.removeHeader(name);
+      for (const name of res.getHeaderNames()) if (forwardableResponseHeader(name) || name === "x-upstream-request-id" || ROUTE_EVIDENCE_HEADERS.includes(name)) res.removeHeader(name);
     }
-    console.error(JSON.stringify({ type: "upstream_attempt_failed", requestId: id, model, protocol: p, provider, routeIndex, upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, elapsedMs: Date.now() - started, firstByteMs, ttftMs: ttft, firstVisibleMs, abortReason, streamOutcome: e.streamOutcome ?? null, headersSent: res.headersSent }));
+    console.error(JSON.stringify({ type: "upstream_attempt_failed", requestId: id, model, protocol: p, provider, routeIndex, ...(routeEvidence ? { routeEvidence } : {}), upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, elapsedMs: Date.now() - started, firstByteMs, ttftMs: ttft, firstVisibleMs, abortReason, streamOutcome: e.streamOutcome ?? null, headersSent: res.headersSent }));
     throw e;
   } finally {
     upstreamAbort.cleanup();
@@ -1898,6 +1909,9 @@ async function handle(req, res) {
   const action = actionFor(req, p);
   if (!model) return res.status(400).json({ error: { type: "ModelError", message: "A model is required." } });
   const available = candidates(requestedModel, p);
+  // Capture the same candidate-index snapshot, before any awaited breaker or
+  // provider work. A later TTL refresh cannot relabel an active attempt.
+  const routeEvidenceRegistry = candidateIndexCache.evidence;
   if (!available.length) {
     const freeOnly = typeof requestedModel === "string" && FREE_ID_SUFFIX_RE.test(requestedModel);
     return res.status(404).json({ error: { type: "ModelError", message: freeOnly
@@ -1983,7 +1997,7 @@ async function handle(req, res) {
     }
     try {
       const skipProxyCheck = breakerChecked && i === firstViableIndex;
-      await proxy(req, res, r, p, model, action, id, i > 0, cbProvider, skipProxyCheck, i);
+      await proxy(req, res, r, p, model, action, id, i > 0, cbProvider, skipProxyCheck, i, routeEvidenceRegistry?.get(r));
       return;
     } catch (e) {
       if (e.clientDisconnected || req.aborted || (res.destroyed && !res.writableEnded)) {
@@ -2410,6 +2424,14 @@ app.get("/metrics", metricsAuth, async (req, res) => {
 // the correct ~$0.75 with the discount applied. Baking the resolved rate
 // in here fixes both call sites (display + real debit) with one change,
 // without touching either of the app's cost-estimation functions.
+// Optional evidence must not make an existing route unavailable if metadata
+// or pricing is malformed; ordinary routing and billing own their checks.
+function evidenceForRoute(route, identity, atMs) {
+  if (!identity) return null;
+  try { return routeEvidenceForTariff(identity, resolvedCostFor(route, atMs), route.billingMultiplier ?? 1); }
+  catch { return null; }
+}
+
 function resolvedCostFor(r, atMs) {
   if (!r.cost) return r.cost;
   // TIME tier first, exactly as costOf() bills: the exposed /v1/models price
@@ -2450,6 +2472,7 @@ app.get("/v1/models", modelsAuth, (_req, res) => {
   }
   if (validUntil !== Infinity) validUntil = Math.min(validUntil, now + 60_000);
   const grouped = new Map();
+  const routeEvidenceRegistry = buildRouteEvidenceRegistry(allRoutes);
   // An alias is a separate CATALOG entry (clients must be able to discover
   // it) but NOT a separate route object. Add it to the same entry's
   // protocol-specific route lists so reasoning/cost metadata is inherited.
@@ -2472,7 +2495,18 @@ app.get("/v1/models", modelsAuth, (_req, res) => {
   const data = [...grouped.values()].map((entry) => {
     const reasoning_by_protocol = Object.fromEntries([...entry._routesByProtocol].map(([protocolName, protocolRoutes]) => [protocolName, aggregateReasoningMetadata(protocolRoutes)]));
     const { _routesByProtocol, _allRoutes, ...publicEntry } = entry;
-    return { ...publicEntry, reasoning: aggregateReasoningMetadata(_allRoutes), reasoning_by_protocol };
+    // A fallback chain is not a prediction of its winning provider. Only a
+    // single eligible, explicitly annotated route for a protocol can supply
+    // catalog evidence; a completed response can still identify its actual
+    // annotated winner via headers even if the catalog was ambiguous.
+    const route_evidence_by_protocol = Object.fromEntries([..._routesByProtocol].flatMap(([protocolName, protocolRoutes]) => {
+      if (protocolRoutes.length !== 1) return [];
+      const route = protocolRoutes[0];
+      const evidence = evidenceForRoute(route, routeEvidenceRegistry.get(route), now);
+      return evidence ? [[protocolName, evidence]] : [];
+    }));
+    return { ...publicEntry, reasoning: aggregateReasoningMetadata(_allRoutes), reasoning_by_protocol,
+      ...(Object.keys(route_evidence_by_protocol).length ? { route_evidence_by_protocol } : {}) };
   });
   const payload = { object: "list", data };
   modelsPayloadCache = { source: allRoutes, payload, validUntil };
