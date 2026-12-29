@@ -373,15 +373,13 @@ const keys = ttlCache(() => new Set((process.env.GATEWAY_API_KEYS || "").split("
 // server-side; never place secrets in route JSON.
 // Keep provider API keys server-side; never place secrets in route JSON.
 
-// ─── Public model ids: ":free" suffix stripping ──────────────────────────────
-// Provider free tiers are configured with ids like "qwen3.8-flash:free", but
-// clients should never see or type the ":free" suffix. The gateway exposes
-// the STRIPPED id publicly (/v1/models, routing, metrics, breakers) while
-// calling the upstream with the REAL id (kept in upstreamModel). These are
-// genuinely different models from their paid namesakes (different upstream
-// entries), so nothing is merged away: a stripped free route and an explicit
-// paid route for the same public id simply coexist as priority-ordered
-// fallback candidates, exactly like two providers for one model already do.
+// ─── Public model IDs: legacy suffix normalization ─────────────────────────
+// For compatibility, normalize a trailing ":free" to the common public ID.
+// Keep the configured upstream identifier (or explicit upstreamModel) for
+// provider requests. Distinct routes for the resulting public ID coexist in
+// priority order, including routes with different provider pricing.
+// Explicit legacy ":free" requests restrict the candidate set to configured
+// zero-priced routes; canonical requests retain normal routing and fallback.
 const FREE_ID_SUFFIX_RE = /:free$/i;
 function normalizeRouteFreeId(r) {
   if (typeof r?.id === "string" && FREE_ID_SUFFIX_RE.test(r.id)) {
@@ -826,7 +824,27 @@ const actionFor = (req, p) => {
   // so anything else is collapsed to the safe non-streaming default.
   return action === "streamGenerateContent" || action === "generateContent" ? action : "generateContent";
 };
-const candidates = (model, p) => getCandidateIndex().get(`${publicModelId(model)}|${p}`) || [];
+// A zero-cost estimate is eligible only with explicit base input/output rates,
+// no paid/unknown optional price or schedule, and the actual provider's
+// legacy free ID. A zero multiplier is not proof that upstream charges zero.
+// This is a configured-route safeguard, not verification of provider terms.
+function isLegacyFreeRoute(route) {
+  const upstreamModel = route.upstreamModel || route.id;
+  const cost = route.cost;
+  return typeof upstreamModel === "string" && FREE_ID_SUFFIX_RE.test(upstreamModel)
+    && cost && typeof cost === "object" && !Array.isArray(cost)
+    && cost.input === 0 && cost.output === 0
+    && Object.values(cost).every(rate => rate === 0)
+    && route.pricing_schedule === undefined
+    && (route.billingMultiplier === undefined
+      || (Number.isFinite(route.billingMultiplier) && route.billingMultiplier >= 0));
+}
+const candidates = (model, p) => {
+  const routes = getCandidateIndex().get(`${publicModelId(model)}|${p}`) || [];
+  return typeof model === "string" && FREE_ID_SUFFIX_RE.test(model)
+    ? routes.filter(isLegacyFreeRoute)
+    : routes;
+};
 
 // SSRF GUARD: every proxied request and every discovery poll fetches a URL
 // built from operator-configured env vars. If an attacker could ever inject
@@ -1510,7 +1528,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // model in the body.
     const upstreamModel = r.upstreamModel || r.id;
     let outgoingBody =
-      p !== "gemini-generate" && upstreamModel !== model
+      p !== "gemini-generate" && upstreamModel !== req.body?.model
         ? { ...req.body, model: upstreamModel }
         : req.body;
     // Normalize the canonical reasoning_effort for this exact fallback route.
@@ -1868,14 +1886,19 @@ async function handle(req, res) {
     else if (p === "anthropic-messages") req.body = { model, max_tokens: 4096, messages: [{ role: "user", content: req.body }] };
     else if (p === "gemini-generate") req.body = { contents: [{ role: "user", parts: [{ text: req.body }] }] };
   }
-  // Accept legacy ":free"-suffixed client requests too: they route to the
-  // same stripped public id, so old callers keep working after the public
-  // catalog switched to clean ids and aliases route by their public id too.
+  // Resolve using the raw requested ID before canonicalizing it for metrics.
+  // Explicit free-only intent must survive every fallback attempt.
+  const requestedModel = model;
   model = publicModelId(model);
   const action = actionFor(req, p);
   if (!model) return res.status(400).json({ error: { type: "ModelError", message: "A model is required." } });
-  const available = candidates(model, p);
-  if (!available.length) return res.status(404).json({ error: { type: "ModelError", message: `No ${p} route is configured for ${model}.` } });
+  const available = candidates(requestedModel, p);
+  if (!available.length) {
+    const freeOnly = typeof requestedModel === "string" && FREE_ID_SUFFIX_RE.test(requestedModel);
+    return res.status(404).json({ error: { type: "ModelError", message: freeOnly
+      ? "No eligible zero-priced route is configured for this model."
+      : `No ${p} route is configured for ${model}.` } });
+  }
   // SECURITY: reject a non-object JSON body (e.g. `"hi"` or `[1,2]`, which
   // express.json happily parses) before it reaches proxy(). There, the model
   // substitution does `{ ...req.body, model }` -- spreading a string explodes
