@@ -6,6 +6,9 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  // Runtime provider routes and decision caps are managed in Cloudflare.
+  // Never remove dashboard variables on a code-only deployment.
+  "keep_vars": true,
   "vars": {
     "RUNTIME": "cloudflare"
   },
