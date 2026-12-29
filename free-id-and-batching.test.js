@@ -2,7 +2,7 @@
 //   1. ":free" id normalization: routes configured with a ":free" suffix are
 //      exposed publicly WITHOUT the suffix (catalog, routing, metrics,
 //      breakers) while the upstream still receives the REAL ":free" id.
-//      Legacy clients that still send the ":free" id keep working.
+//      Explicit ":free" requests can use only eligible zero-priced routes.
 //   2. Metrics write micro-batcher: in DB mode record* enqueues and the
 //      window flush persists (or, when the database is unreachable, drains
 //      the whole window into the in-memory fallback so nothing vanishes).
@@ -46,6 +46,11 @@ test.before(async () => {
       let model = "";
       try { model = JSON.parse(raw || "{}").model || ""; } catch {}
       capturedModels.push(model);
+      if (["fallback-restricted:free", "safe-fallback-primary:free"].includes(model)) {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Fixture temporarily unavailable" } }));
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ id: "x", object: "chat.completion", choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }));
     });
@@ -60,14 +65,28 @@ test.before(async () => {
   process.env.MODEL_DISCOVERY_JSON = "[]";
   process.env.FREE_UP_KEY = "dummy";
   process.env.MODEL_ROUTES_JSON = JSON.stringify([
-    // The ":free" id in operator config is what users should never see.
-    { id: "qwen3.8-flash:free", protocol: "openai-chat", provider: "qwenfree", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}`, upstreamApiKeyEnv: "FREE_UP_KEY" },
+    // Preserve native upstream IDs while canonical public IDs stay stable.
+    { id: "qwen3.8-flash:free", protocol: "openai-chat", provider: "qwenfree", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}`, upstreamApiKeyEnv: "FREE_UP_KEY", cost: { input: 0, output: 0 } },
     // An explicit upstreamModel already carrying the real id is respected.
-    { id: "mimo-v2.6-flash:free", protocol: "openai-chat", provider: "mimofree", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}`, upstreamApiKeyEnv: "FREE_UP_KEY", upstreamModel: "mimo-v2.6-flash:free" },
+    { id: "mimo-v2.6-flash:free", protocol: "openai-chat", provider: "mimofree", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}`, upstreamApiKeyEnv: "FREE_UP_KEY", upstreamModel: "mimo-v2.6-flash:free", cost: { input: 0, output: 0 } },
     // A paid route for the same public id as the free one coexists as a
     // fallback candidate instead of colliding (different upstream model).
-    { id: "glm-5.3-flash", protocol: "openai-chat", provider: "glmpaid", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}`, upstreamApiKeyEnv: "FREE_UP_KEY", priority: 10 },
-    { id: "glm-5.3-flash:free", protocol: "openai-chat", provider: "glmfree", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}`, upstreamApiKeyEnv: "FREE_UP_KEY", priority: 20 },
+    { id: "glm-5.3-flash", protocol: "openai-chat", provider: "glmpaid", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}`, upstreamApiKeyEnv: "FREE_UP_KEY", priority: 10, cost: { input: 1, output: 2 } },
+    { id: "glm-5.3-flash:free", protocol: "openai-chat", provider: "glmfree", upstreamBaseURL: `http://127.0.0.1:${upstreamPort}`, upstreamApiKeyEnv: "FREE_UP_KEY", priority: 20, cost: { input: 0, output: 0 } },
+    ...[
+      { id: "fallback-restricted:free", priority: 1, cost: { input: 0, output: 0 } },
+      { id: "fallback-restricted", upstreamModel: "paid-fallback-upstream", priority: 2, cost: { input: 1, output: 2 } },
+      { id: "unknown-price:free" },
+      { id: "paid-only", cost: { input: 1, output: 2 } },
+      { id: "explicit-paid:free", upstreamModel: "paid-upstream", cost: { input: 0, output: 0 } },
+      { id: "paid-cache:free", cost: { input: 0, output: 0, cache_write: 1 } },
+      { id: "paid-tier:free", cost: { input: 0, output: 0, context_over_200k: { output: 2 } } },
+      { id: "paid-schedule:free", cost: { input: 0, output: 0 }, pricing_schedule: { timezone: "UTC", tiers: [] } },
+      { id: "zero-multiplier:free", cost: { input: 1, output: 2 }, billingMultiplier: 0 },
+      { id: "safe-fallback:free", upstreamModel: "safe-fallback-primary:free", priority: 1, cost: { input: 0, output: 0 } },
+      { id: "safe-fallback:free", upstreamModel: "safe-fallback-secondary:free", priority: 2, cost: { input: 0, output: 0 } },
+      ...["openai-responses", "anthropic-messages", "gemini-generate"].map(protocol => ({ id: "native-paid-only", protocol, cost: { input: 1, output: 2 } })),
+    ].map(route => ({ protocol: "openai-chat", provider: route.id, upstreamBaseURL: `http://127.0.0.1:${upstreamPort}`, upstreamApiKeyEnv: "FREE_UP_KEY", ...route })),
   ]);
   const { default: app } = await import(`./server.js?freeid=${Date.now()}`);
   gateway = http.createServer(app);
@@ -117,6 +136,62 @@ test("1d. legacy clients still sending the :free id keep working", async () => {
   assert.equal(r.status, 200, `legacy alias must route, got ${r.status}: ${r.body}`);
   await settle();
   assert.equal(capturedModels.at(-1), "qwen3.8-flash:free");
+});
+
+test("explicit :free request bypasses higher-priority paid route", async () => {
+  const start = capturedModels.length;
+  const r = await post("glm-5.3-flash:FREE");
+  assert.equal(r.status, 200);
+  assert.deepEqual(capturedModels.slice(start), ["glm-5.3-flash:free"]);
+});
+
+test("explicit :free request cannot fall back to a paid route", async () => {
+  const start = capturedModels.length;
+  const r = await post("fallback-restricted:free");
+  assert.ok(r.status >= 400);
+  assert.deepEqual(capturedModels.slice(start), ["fallback-restricted:free"]);
+});
+
+test("explicit :free fails before upstream when no verified zero-rate candidate exists", async () => {
+  const start = capturedModels.length;
+  for (const id of ["unknown-price", "paid-only", "explicit-paid", "paid-cache", "paid-tier", "paid-schedule", "zero-multiplier"]) {
+    const r = await post(id + ":free");
+    assert.equal(r.status, 404, id);
+  }
+  assert.deepEqual(capturedModels.slice(start), []);
+});
+
+test("canonical request may use authorized paid fallback", async () => {
+  const start = capturedModels.length;
+  const r = await post("fallback-restricted");
+  assert.equal(r.status, 200);
+  assert.deepEqual(capturedModels.slice(start), ["fallback-restricted:free", "paid-fallback-upstream"]);
+});
+
+test("free-only request may fall back to another eligible route", async () => {
+  const start = capturedModels.length;
+  const r = await post("safe-fallback:free");
+  assert.equal(r.status, 200);
+  assert.deepEqual(capturedModels.slice(start), ["safe-fallback-primary:free", "safe-fallback-secondary:free"]);
+});
+
+test("explicit free intent rejects priced native routes and plaintext requests before upstream", async () => {
+  const start = capturedModels.length;
+  const headers = { Authorization: `Bearer ${GW_KEY}`, "Content-Type": "application/json" };
+  for (const [path, body] of [
+    ["/v1/responses", { model: "native-paid-only:free", input: "test" }],
+    ["/v1/messages", { model: "native-paid-only:free", max_tokens: 10, messages: [] }],
+    ["/v1beta/models/native-paid-only:free:generateContent", { contents: [] }],
+    ["/v1beta/models/native-paid-only:free:streamGenerateContent", { contents: [] }],
+  ]) {
+    assert.equal((await request(gatewayPort, { path, method: "POST", headers, body })).status, 404, path);
+  }
+  assert.equal((await request(gatewayPort, {
+    path: "/v1/chat/completions?model=paid-only:free",
+    method: "POST", headers: { ...headers, "Content-Type": "text/plain" },
+    body: "test",
+  })).status, 404);
+  assert.deepEqual(capturedModels.slice(start), []);
 });
 
 test("1e. a paid route and a stripped free route coexist for one public id (priority order)", async () => {
