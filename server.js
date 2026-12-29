@@ -35,6 +35,8 @@ import {
   imageStoreConfigured, claimImageOperation, settleImageOperation,
   settleImagePreflightRefusal, lookupImagePreflightRefusal,
 } from "./image-operation-store.js";
+import { DECISION_BODY_LIMIT, isNativeDecisionRoute } from "./decision-routes.js";
+import { createDecisionHandler, decisionCatalogHandler } from "./decision-handler.js";
 
 
 // Cloudflare Workers detection: on Workers the Node http server is provided
@@ -102,7 +104,7 @@ app.use((req, res, next) => {
   res.locals.requestStartedAt = Date.now();
   res.setHeader("x-gateway-request-id", id);
   // Private, paid binary output and all its errors must never be cached.
-  if (isImagePath(req)) {
+  if (isImagePath(req) || isDecisionPath(req)) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Should-Retry", "false");
   }
@@ -116,6 +118,7 @@ app.use((req, res, next) => {
 const WORKERS_BODY_LIMIT = 25 * 1024 * 1024;
 const IMAGE_BODY_LIMIT = 32 * 1024;
 const isImagePath = req => ["/v1/images/generations", "/v1/images/operation-status"].includes(String(req.path || "").replace(/\/+$/, "").toLowerCase());
+const isDecisionPath = req => ["/v1/systemone", "/v1/decision-models"].includes(String(req.path || "").replace(/\/+$/, "").toLowerCase());
 function workersBodyParser() {
   return (req, res, next) => {
     if (req.method === "GET" || req.method === "HEAD") return next();
@@ -123,7 +126,7 @@ function workersBodyParser() {
     const isJson = ct.includes("json") || ct === "";
     const isText = ct.startsWith("text/");
     const chunks = [];
-    const bodyLimit = isImagePath(req) ? IMAGE_BODY_LIMIT : WORKERS_BODY_LIMIT;
+    const bodyLimit = isDecisionPath(req) ? DECISION_BODY_LIMIT : isImagePath(req) ? IMAGE_BODY_LIMIT : WORKERS_BODY_LIMIT;
     let size = 0;
     let done = false;
     const fail = (err) => { if (done) return; done = true; err.status = err.status || 400; next(err); };
@@ -157,13 +160,15 @@ if (IS_WORKERS) {
 } else {
   const normalJson = express.json({ limit: "25mb" });
   const imageJson = express.json({ limit: IMAGE_BODY_LIMIT });
-  app.use((req, res, next) => (isImagePath(req) ? imageJson : normalJson)(req, res, next));
+  const decisionJson = express.json({ limit: DECISION_BODY_LIMIT });
+  app.use((req, res, next) => (isDecisionPath(req) ? decisionJson : isImagePath(req) ? imageJson : normalJson)(req, res, next));
   // Accept direct natural-language prompts as well as JSON. JSON clients keep
   // the existing OpenAI/Anthropic/Gemini shapes; text/plain is normalized in
   // handle() after the protocol and requested model are known.
   const normalText = express.text({ type: ["text/plain", "text/*"], limit: "25mb" });
   const imageText = express.text({ type: ["text/plain", "text/*"], limit: IMAGE_BODY_LIMIT });
-  app.use((req, res, next) => (isImagePath(req) ? imageText : normalText)(req, res, next));
+  const decisionText = express.text({ type: ["text/plain", "text/*"], limit: DECISION_BODY_LIMIT });
+  app.use((req, res, next) => (isDecisionPath(req) ? decisionText : isImagePath(req) ? imageText : normalText)(req, res, next));
 }
 
 // CORS: the settings/gateway dashboard on entry-agents.vercel.app calls
@@ -457,7 +462,7 @@ const routes = ttlCache(() => {
   // fallback entry silently replaced the primary instead of coexisting
   // as a second candidates() entry, so handle()'s priority-ordered
   // fallback loop never actually got two routes to try.
-  for (const r of [...configured(), ...discovered].filter(route => route.protocol !== IMAGE_PROTOCOL)) m.set(`${r.id}|${r.protocol}|${r.upstreamBaseURL}|${r.upstreamModel || r.id}|${r.upstreamApiKeyEnv || ""}`, r);
+  for (const r of [...configured(), ...discovered].filter(route => route.protocol !== IMAGE_PROTOCOL && !isNativeDecisionRoute(route,aliasStrings(route.aliases)))) m.set(`${r.id}|${r.protocol}|${r.upstreamBaseURL}|${r.upstreamModel || r.id}|${r.upstreamApiKeyEnv || ""}`, r);
   return [...m.values()];
 });
 
@@ -2507,6 +2512,17 @@ app.post("/v1/images/operation-status", imageAuth, async (req, res) => {
   }
   return imageError(res, 409, "image_operation_unresolved", "Image generation outcome is not confirmed.");
 });
+app.get("/v1/decision-models", auth, decisionCatalogHandler);
+app.post("/v1/systemone", auth, concurrencyGuard, spendLimitGuard, createDecisionHandler({
+  deadlineAt: gatewayDeadlineAt,
+  onAttempt: ({ requestId, provider, model, status, latency, usage, estimatedCost, costBasis }) => {
+    recordRequest(provider, model, status, latency, null, usage ? {
+      input: usage.input_tokens, output: 0, cache_read: 0, cache_write: 0, reasoning: 0,
+    } : null, usage ? estimatedCost : null, false);
+    log({ type: "decision_meter", requestId, provider, model, status, estimatedCost, costBasis });
+    defer(scheduleWindowFlush());
+  },
+}));
 app.post("/v1/chat/completions", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
 app.post("/v1/responses", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
 app.post("/v1/messages", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
