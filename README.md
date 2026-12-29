@@ -128,3 +128,11 @@ npm run test:security
 Read [the architecture decision record](docs/ARCHITECTURE.md) for historical context; this README describes the current API contract. [Provider route examples](providers/) are configuration templates, not assertions of current pricing or availability.
 
 Built for [Entry Agents](https://github.com/entryagents/entry-agents).
+
+### Native decision models (optional)
+
+The native decision API is separate from language inference. `GET /v1/decision-models` exposes the available decision model to an enrolled key; `POST /v1/systemone` classifies bounded state and questions. It does not produce chat completions or replace the user's selected model.
+
+The feature is disabled by default. An operator must provision a separate durable PostgreSQL database, apply the [decision budget migration](migrations/0004-decision-budget.sql), and configure the dedicated decision database URL (`GATEWAY_DECISION_DATABASE_URL`), upstream SubQ credential (`SUBQ_API_KEY` by default), explicit decision-key enrollment (`GATEWAY_DECISION_ALLOWED_KEY_HASHES`), and a lifetime per-key decision budget (`GATEWAY_DECISION_PER_KEY_CAP_USD`). Keep `GATEWAY_DECISIONS_ENABLED=0` until deployment and accounting are verified. The configured cap applies only to this decision endpoint, not the language APIs. Unknown provider outcomes retain their reservation; the gateway never retries or silently switches providers. Estimates use baseline list pricing, not provider invoices. Aggregate estimated spend includes known input-token costs only for decisions; uncertain reservations remain in the authoritative decision ledger and are logged as conservative holds. If an upstream host allowlist is configured, it must explicitly permit the fixed SubQ host.
+
+Keep credentials in your deployment secret store. Use only synthetic, consented inputs for evaluation until your application has its own admission, privacy and settlement integration.
