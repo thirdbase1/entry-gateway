@@ -18,6 +18,8 @@ node gateway-v2-conformance.mjs ./v2/local-server.js 1000 64
 
 The local entry rejects non-loopback routes, redirects and paid media/decision lanes. The harness discards inherited configuration and refuses non-loopback network requests. It exercises native payloads and streaming, pre-commit fallback, explicit free restrictions, incomplete streams, cancellation, cache/usage accounting, and bounded concurrent requests. Results characterize a synthetic single-process environment, not production capacity or provider invoices.
 
+[Staged v2 accounting contract](v2-accounting.md) covers exact receipts and atomic per-scope reservations. No generic language route is enrolled.
+
 ## Next gates
 
 - Extract the shared native transport without changing the authenticated boundary or provider request semantics.
