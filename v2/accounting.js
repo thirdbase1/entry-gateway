@@ -119,6 +119,14 @@ export function createBoundedAccounting({ contracts, store }) {
     // errors or disconnect. A canceled attempt retains the hold unless there
     // is independent terminal evidence.
     if (signal?.aborted) return {status:"unknown_outcome"};
+    // Claim is only a financial reservation. Reconciliation can refuse
+    // and release it before this second, independently durable transition.
+    // Never infer dispatch permission from an existing grant or retry it.
+    let granted;
+    try { granted = await store.grantDispatch({...id,attempt}); }
+    catch { return {status:"unknown_dispatch_grant"}; }
+    if (granted !== attempt) return {status:"dispatch_denied"};
+    if (signal?.aborted) return {status:"unknown_outcome"};
     let result;
     try { result = await c.dispatch(boundRequest,{attempt,operationHash:id.operationHash, quote,signal}); }
     catch { return {status:"unknown_outcome"}; }

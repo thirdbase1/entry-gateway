@@ -20,12 +20,23 @@ test("bounded v2 accounting against isolated PostgreSQL", {skip:!port}, async ()
     sql = postgres({host:"127.0.0.1",port,username:"fixture",database:name,max:20,connect_timeout:3});
     const ddl = await sql.reserve();
     try { await ddl.unsafe(await readFile(new URL("../migrations/0006-v2-accounting.sql",import.meta.url),"utf8")); } finally { ddl.release(); }
+    // A pre-migration hold may already have dispatched under 0006. Never
+    // turn it into a new dispatch permission once the additive fence lands.
+    const oldScope=hash("legacy-scope"), oldHash=hash("legacy-operation"), oldAttempt=randomUUID(), oldQuote=hash("legacy-quote");
+    await sql`insert into gw_v2_budgets(scope,provider_cap,charge_cap,provider_held_spent,charge_held_spent) values (${oldScope},10,20,10,20)`;
+    await sql`insert into gw_v2_operations(scope,operation_hash,attempt,quote_digest,authority,route,revision,tariff,request_digest,mode,provider_max,charge_max) values (${oldScope},${oldHash},${oldAttempt},${oldQuote},'fixture',${hash("route")},${hash("rev")},${hash("tariff")},${hash("request")},'paid',10,20)`;
+    const fenceDdl=await sql.reserve();
+    try { await fenceDdl.unsafe(await readFile(new URL("../migrations/0007-v2-dispatch-fence.sql",import.meta.url),"utf8")); } finally { fenceDdl.release(); }
     const scope = hash("owner"), other=hash("other"), freeScope=hash("free");
     await sql`insert into gw_v2_budgets(scope,provider_cap,charge_cap) values (${scope},100,200),(${other},100,200),(${freeScope},0,0)`;
     const route = hash("route"), revision=hash("rev"), tariff=hash("tariff"), authority="fixture";
     const issued=new Set();
     let dispatches=0, receipts=new Map(), behavior="success";
     const store=createAccountingStore((text,args)=>sql.unsafe(text,args));
+    const legacy={scope:oldScope,operationHash:oldHash,attempt:oldAttempt,quoteDigest:oldQuote};
+    assert.equal((await store.lookup(legacy)).dispatchGranted,true);
+    assert.equal(await store.grantDispatch(legacy),"not_reserved");
+    assert.equal(await store.settle({...legacy,receiptHash:hash("late-legacy-refusal"),providerNano:"0",chargeNano:"0",state:"refused_before_dispatch"}),"unresolved");
     const make = (db=store)=>createBoundedAccounting({store:db,contracts:[{authority,route,revision,tariff,
       quote: request=>({requestDigest:hash(JSON.stringify(request)),maxProviderNano:request.free?"0":"10",maxChargeNano:request.free?"0":"20"}),
       async dispatch(request,{attempt,operationHash,quote}) {
@@ -67,8 +78,34 @@ test("bounded v2 accounting against isolated PostgreSQL", {skip:!port}, async ()
     }
     const [spent]=await sql`select * from gw_v2_budgets where scope=${scope}`;
     assert.equal(spent.provider_held_spent,"40");assert.equal(spent.charge_held_spent,"80");
+    // An independent reconciler releases a held reservation before the
+    // original worker can grant dispatch. Even a resumed worker cannot call.
+    const refuseScope=hash("refuse-scope");
+    await sql`insert into gw_v2_budgets(scope,provider_cap,charge_cap) values (${refuseScope},10,20)`;
+    let grantEntered, releaseGrant;
+    const entered=new Promise(r=>grantEntered=r), heldGrant=new Promise(r=>releaseGrant=r);
+    const pausedStore={...store,async grantDispatch(x){grantEntered(x);await heldGrant;return store.grantDispatch(x);}};
+    const pausedEngine=make(pausedStore), pausedQuote=pausedEngine.issue(binding);
+    const operationRefusal="refused-operation-01", beforeRefusalDispatch=dispatches;
+    const inFlight=pausedEngine.execute({scope:refuseScope,operationId:operationRefusal,quote:pausedQuote,request});
+    const rId=await entered;
+    const refusal={authority,attempt:rId.attempt,operationHash:rId.operationHash,quoteDigest:rId.quoteDigest,receiptId:rId.attempt,state:"refused_before_dispatch",providerNano:"0",chargeNano:"0"};
+    issued.add(refusal);
+    assert.equal(await engine.settle({scope:refuseScope,operationId:operationRefusal,quote:q,rawReceipt:refusal}),"settled");
+    releaseGrant();
+    assert.equal((await inFlight).status,"dispatch_denied");
+    assert.equal(dispatches,beforeRefusalDispatch);
+    assert.equal(await engine.settle({scope:refuseScope,operationId:operationRefusal,quote:q,rawReceipt:refusal}),"settled");
+    const [released]=await sql`select * from gw_v2_budgets where scope=${refuseScope}`;
+    assert.equal(released.provider_held_spent,"0");
+    assert.equal(released.charge_held_spent,"0");
+    // The opposite ordering: the grant wins; a receipt asserting refusal,
+    // even verifier-accepted, cannot release without a true remote fence.
     behavior="refuse";
-    assert.deepEqual(await engine.execute({scope,operationId:"refused-operation-01",quote:q,request}),{status:"settled",outcome:"refused_before_dispatch"});
+    assert.equal((await engine.execute({scope:refuseScope,operationId:"refused-after-grant",quote:q,request})).status,"unknown_outcome");
+    const [notReleased]=await sql`select * from gw_v2_budgets where scope=${refuseScope}`;
+    assert.equal(notReleased.provider_held_spent,"10");
+    assert.equal(notReleased.charge_held_spent,"20");
     const [afterRefusal]=await sql`select * from gw_v2_budgets where scope=${scope}`;
     assert.equal(afterRefusal.provider_held_spent,"40");assert.equal(afterRefusal.charge_held_spent,"80");
     behavior="known_failure";
@@ -116,6 +153,7 @@ test("bounded v2 accounting against isolated PostgreSQL", {skip:!port}, async ()
     // Over-bound and colliding receipts must not release a new hold.
     const directHash=hash("new-operation"), directAttempt=randomUUID();
     assert.equal(await store.claim({scope:other,operationHash:directHash,attempt:directAttempt,quoteDigest:q.quoteDigest,quote:q}),directAttempt);
+    assert.equal(await store.grantDispatch({scope:other,operationHash:directHash,attempt:directAttempt,quoteDigest:q.quoteDigest}),directAttempt);
     const original=receipts.get(h);
     const reused=createHash("sha256").update("entry-v2-receipt:").update(JSON.stringify([original.authority,original.receiptId])).digest("hex");
     assert.equal(await store.settle({scope:other,operationHash:directHash,attempt:directAttempt,quoteDigest:q.quoteDigest,receiptHash:hash("over"),providerNano:"11",chargeNano:"8",state:"succeeded"}),"unresolved");
@@ -163,6 +201,42 @@ test("bounded v2 accounting against isolated PostgreSQL", {skip:!port}, async ()
     }
     const [aggregate]=await sql`select sum(provider_held_spent)::text n from gw_v2_budgets where scope in (${a},${b})`;
     assert.equal(aggregate.n,"20");
+    // Lost grant ACK cannot dispatch, even when the grant committed.
+    const grantScope=hash("grant-scope");
+    await sql`insert into gw_v2_budgets(scope,provider_cap,charge_cap) values (${grantScope},10,20)`;
+    let lostId;
+    const lostGrant=make({...store,async grantDispatch(x){lostId=x;assert.equal(await store.grantDispatch(x),x.attempt);throw Error("grant ACK lost");}});
+    const lostGrantQuote=lostGrant.issue(binding), countBeforeLost=dispatches, lostOperation="lost-grant-attempt";
+    assert.equal((await lostGrant.execute({scope:grantScope,operationId:lostOperation,quote:lostGrantQuote,request})).status,"unknown_dispatch_grant");
+    assert.equal(await store.grantDispatch(lostId),"not_reserved");
+    assert.equal((await restarted.execute({scope:grantScope,operationId:lostOperation,quote:freshQuote,request})).status,"duplicate");
+    assert.equal(dispatches,countBeforeLost);
+    assert.equal(await store.settle({...lostId,receiptHash:hash("lost-grant-false-refusal"),providerNano:"0",chargeNano:"0",state:"refused_before_dispatch"}),"unresolved");
+    // 50 independent grant/refusal races against the real SQL authority.
+    const raceScope=hash("race-scope");
+    await sql`insert into gw_v2_budgets(scope,provider_cap,charge_cap) values (${raceScope},500,1000)`;
+    for (let i=0;i<50;i++){
+      const ident={scope:raceScope,operationHash:hash("race"+i),attempt:randomUUID(),quoteDigest:q.quoteDigest};
+      assert.equal(await store.claim({...ident,quote:q}),ident.attempt);
+      const args={...ident,receiptHash:hash("race-refusal"+i),providerNano:"0",chargeNano:"0",state:"refused_before_dispatch"};
+      assert.equal(await store.settle({...args,state:"succeeded"}),"unresolved");
+      assert.equal(await store.settle({...args,state:"failed_known"}),"unresolved");
+      assert.equal(await store.grantDispatch({...ident,attempt:randomUUID()}),"not_reserved");
+      assert.equal(await store.grantDispatch({...ident,quoteDigest:hash("wrong")}),"not_reserved");
+      const grant=()=>store.grantDispatch(ident), refuse=()=>store.settle(args);
+      const first=i%2===0;
+      const result=await Promise.all(first?[grant(),refuse()]:[refuse(),grant()]);
+      const [dispatchResult,refusalResult]=first?result:result.reverse();
+      assert.ok((dispatchResult===ident.attempt && refusalResult==="unresolved") || (dispatchResult==="not_reserved" && refusalResult==="settled"));
+      assert.equal(await store.grantDispatch(ident),"not_reserved");
+    }
+    const singleGrant={scope:raceScope,operationHash:hash("single-grant"),attempt:randomUUID(),quoteDigest:q.quoteDigest};
+    // Add room regardless of race winner distribution.
+    await sql`update gw_v2_budgets set provider_cap=510,charge_cap=1020 where scope=${raceScope}`;
+    assert.equal(await store.claim({...singleGrant,quote:q}),singleGrant.attempt);
+    const grants=await Promise.all(Array.from({length:40},()=>store.grantDispatch(singleGrant)));
+    assert.equal(grants.filter(x=>x===singleGrant.attempt).length,1);
+    assert.equal(grants.filter(x=>x==="not_reserved").length,39);
     // Zero-cost operations cannot use a monetary cap to enforce rate or
     // storage limits. Explicitly demonstrate the missing separate gate.
     behavior="success";
