@@ -970,15 +970,20 @@ const usageOf = x => {
   // OpenAI-style fields already handled below, so any DeepSeek route
   // reports cache hits correctly too, not just OpenAI/Anthropic-shaped
   // ones.
-  const cacheRead = u.cache_read_input_tokens ?? u.cache_read_tokens ?? u.cached_tokens ?? promptDetails.cached_tokens ?? u.cachedContentTokenCount ?? u.prompt_cache_hit_tokens ?? 0;
+  const rawRead = u.cache_read_input_tokens ?? u.cache_read_tokens ?? u.cached_tokens ?? promptDetails.cached_tokens ?? u.cachedContentTokenCount ?? u.prompt_cache_hit_tokens;
+  const rawWrite = u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? u.cache_write_tokens ?? promptDetails.cache_write_tokens;
+  const cacheRead = reportedTokenCount(rawRead) ?? 0;
   const writeDetails = cacheWriteDetailsOf(u, promptDetails);
-  const cacheWrite = reportedTokenCount(u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? u.cache_write_tokens ?? promptDetails.cache_write_tokens) ?? cacheWriteDetailTotal(writeDetails) ?? 0;
+  const cacheWrite = reportedTokenCount(rawWrite) ?? cacheWriteDetailTotal(writeDetails) ?? 0;
+  const malformedCache = (rawRead !== undefined && reportedTokenCount(rawRead) === undefined) ||
+    (rawWrite !== undefined && reportedTokenCount(rawWrite) === undefined && !writeDetails);
   const completeWriteDetails = matchingCacheWriteDetails(writeDetails, cacheWrite);
   return {
-    input: u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? 0,
-    output: u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? 0,
+    input: reportedTokenCount(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount),
+    output: reportedTokenCount(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount),
     cache_read: cacheRead,
     cache_write: cacheWrite,
+    ...(malformedCache ? { input_breakdown_unverified: true } : {}),
     ...(completeWriteDetails ? { cache_write_details: completeWriteDetails } : {}),
     reasoning: u.reasoning_tokens ?? completionDetails.reasoning_tokens ?? u.thoughtsTokenCount ?? 0
   };
@@ -999,11 +1004,13 @@ function mergeUsage(prev, next) {
   // Later sparse usage events do not erase a complete earlier breakdown.
   // Never combine different snapshots into invented lifetime counts.
   const details = matchingCacheWriteDetails(next.cache_write_details, cacheWrite) ?? matchingCacheWriteDetails(prev.cache_write_details, cacheWrite);
+  const maxKnown = (a, b) => a === undefined ? b : b === undefined ? a : Math.max(a, b);
   return {
-    input: Math.max(prev.input || 0, next.input || 0),
-    output: Math.max(prev.output || 0, next.output || 0),
+    input: maxKnown(prev.input, next.input),
+    output: maxKnown(prev.output, next.output),
     cache_read: Math.max(prev.cache_read || 0, next.cache_read || 0),
     cache_write: cacheWrite,
+    ...(prev.input_breakdown_unverified || next.input_breakdown_unverified ? { input_breakdown_unverified: true } : {}),
     ...(details ? { cache_write_details: details } : {}),
     reasoning: Math.max(prev.reasoning || 0, next.reasoning || 0),
   };
@@ -1078,27 +1085,28 @@ function cacheRateMultipliersFor(route) {
 function resolvedCacheRates(route, cost) {
   const nativePricing = nativeWritePricingFamily(route);
   const fallback = cacheRateMultipliersFor(route);
-  const input = cost.input || 0;
+  const input = cost.input;
+  const fromInput = multiplier => validMeterRate(input) ? input * multiplier : undefined;
   const nativeShort = nativePricing === "openai" ? cost.cache_write_30m :
     nativePricing === "anthropic" ? cost.cache_write_5m : undefined;
   const rates = {
-    cache_read: cost.cache_read ?? input * (fallback?.cacheRead ?? 1),
+    cache_read: cost.cache_read ?? fromInput(fallback?.cacheRead ?? 1),
     // Aggregate-only usage has no lifetime information. Preserve the
     // configured flat rate or native default; an unknown reseller uses
     // the same input-rate estimate disclosed in its catalog.
-    cache_write: cost.cache_write ?? nativeShort ?? input * (fallback?.cacheWrite ?? 1),
+    cache_write: cost.cache_write ?? nativeShort ?? fromInput(fallback?.cacheWrite ?? 1),
   };
   for (const key of ["cache_write_30m", "cache_write_12h", "cache_write_5m", "cache_write_1h"]) {
     if (cost[key] !== undefined) rates[key] = cost[key];
   }
   if (nativePricing === "openai") {
-    rates.cache_write_30m ??= cost.cache_write ?? input * 1.25;
+    rates.cache_write_30m ??= cost.cache_write ?? fromInput(1.25);
     // Extended write latency/price is documented for Responses, not Chat
     // Completions. Never invent a reseller or unsupported protocol rate.
-    if (route.protocol === "openai-responses") rates.cache_write_12h ??= input * 2.5;
+    if (route.protocol === "openai-responses") rates.cache_write_12h ??= fromInput(2.5);
   } else if (nativePricing === "anthropic") {
-    rates.cache_write_5m ??= cost.cache_write ?? input * 1.25;
-    rates.cache_write_1h ??= input * 2;
+    rates.cache_write_5m ??= cost.cache_write ?? fromInput(1.25);
+    rates.cache_write_1h ??= fromInput(2);
   }
   return rates;
 }
@@ -1168,12 +1176,21 @@ function cacheBreakdownOf(r, u) {
   return { uncachedInput, cacheRead, cacheWrite };
 }
 
+function inputBreakdownKnown(r, usage) {
+  return !usage.input_breakdown_unverified && (r.protocol === "anthropic-messages" || usage.input === undefined ||
+    (usage.cache_read || 0) + (usage.cache_write || 0) <= usage.input);
+}
+
 function normalizedUsageOf(r, usage) {
   if (!usage) return usage;
+  if (!inputBreakdownKnown(r, usage) || (usage.input === undefined && r.protocol !== "anthropic-messages")) {
+    const { cache_write_details: _details, ...base } = usage;
+    return { ...base, input: undefined, cache_read: undefined, cache_write: undefined, input_breakdown_unverified: true };
+  }
   const { uncachedInput, cacheRead, cacheWrite } = cacheBreakdownOf(r, usage);
   const { cache_write_details: details, ...base } = usage;
   const completeDetails = matchingCacheWriteDetails(details, cacheWrite);
-  return { ...base, input: uncachedInput, cache_read: cacheRead, cache_write: cacheWrite, ...(completeDetails ? { cache_write_details: completeDetails } : {}) };
+  return { ...base, input: usage.input === undefined ? undefined : uncachedInput, cache_read: cacheRead, cache_write: cacheWrite, ...(completeDetails ? { cache_write_details: completeDetails } : {}) };
 }
 
 // costOf accepts an optional 3rd arg (the request-start timestamp) so the
@@ -1181,24 +1198,46 @@ function normalizedUsageOf(r, usage) {
 // stream that crosses a peak boundary mid-flight bills at the regime the
 // upstream actually charged for when the request began. Callers that omit it
 // get Date.now() via applyTimeTier's default.
-const costOf = (r, u, atMs) => {
-  if (!u || !r.cost) return null;
+const validMeterRate = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
+function costObservation(r, u, atMs, terminal = true) {
+  const unknown = { estimatedCost: null, costBasis: "unverified" };
+  if (!u || !r.cost) return unknown;
+  const breakdownKnown = inputBreakdownKnown(r, u);
+  const inputKnown = breakdownKnown && reportedTokenCount(u.input) !== undefined;
+  const outputKnown = reportedTokenCount(u.output) !== undefined;
+  if (!inputKnown && !outputKnown) return unknown;
+  const multiplier = r.billingMultiplier ?? 1;
+  if (!validMeterRate(multiplier)) return unknown;
   const { uncachedInput, cacheRead, cacheWrite } = cacheBreakdownOf(r, u);
-  // TIME tier first (pricing-schedule.js), then CONTEXT bands on top: a
-  // context_over_Nk band that specifies a rate wins for that bucket, anything
-  // it omits inherits the time-applied base. Routes with no pricing_schedule
-  // get the original cost object back untouched (reference-equal).
   const timeApplied = applyTimeTier(r.cost, scheduleOfRoute(r), atMs).cost;
+  // Unknown input cannot select a context-dependent tariff. Never price a
+  // partial receipt using the wrong tier (which could overstate the bound).
+  if (!inputKnown && Object.keys(timeApplied).some(key => CONTEXT_TIER_KEY_RE.test(key))) return unknown;
   const cost = tieredCost(timeApplied, uncachedInput + cacheRead + cacheWrite);
   const rates = resolvedCacheRates(r, cost);
   const writeDetails = matchingCacheWriteDetails(u.cache_write_details, cacheWrite);
-  // Explicit lifetime buckets are mutually exclusive. Never invent writes
-  // from uncached prompt tokens or combine inconsistent snapshots.
-  const cacheWriteCost = writeDetails
-    ? Object.entries(writeDetails).reduce((sum, [ttl, tokens]) => sum + tokens * (rates[`cache_write_${ttl}`] ?? rates.cache_write), 0)
-    : cacheWrite * rates.cache_write;
-  return ((uncachedInput / 1e6) * (cost.input || 0) + (cacheRead / 1e6) * rates.cache_read + cacheWriteCost / 1e6 + ((u.output || 0) / 1e6) * (cost.output || 0)) * (r.billingMultiplier ?? 1);
-};
+  let total = 0, known = false, complete = terminal && inputKnown && outputKnown && validMeterRate(cost.input) && validMeterRate(cost.output);
+  const add = (tokens, rate, observed = true) => {
+    if (!observed || !validMeterRate(rate)) { complete = false; return; }
+    known = true;
+    total += tokens * rate / 1e6;
+  };
+  add(uncachedInput, cost.input, inputKnown);
+  // Zero optional cache tokens need not have an explicit rate; no hidden
+  // cache-write charge is inferred from prompt tokens.
+  if (breakdownKnown && cacheRead > 0) add(cacheRead, rates.cache_read, inputKnown || r.protocol === "anthropic-messages");
+  if (breakdownKnown && cacheWrite > 0) {
+    if (writeDetails) for (const [ttl, tokens] of Object.entries(writeDetails)) {
+      if (tokens > 0) add(tokens, rates[`cache_write_${ttl}`] ?? rates.cache_write, inputKnown || r.protocol === "anthropic-messages");
+    }
+    else add(cacheWrite, rates.cache_write, inputKnown || r.protocol === "anthropic-messages");
+  }
+  add(u.output ?? 0, cost.output, outputKnown);
+  const estimatedCost = total * multiplier;
+  if (!known || !validMeterRate(estimatedCost)) return unknown;
+  return { estimatedCost, costBasis: complete ? "complete_estimate" : "partial_lower_bound" };
+}
+const costOf = (r, u, atMs) => costObservation(r, u, atMs).estimatedCost;
 
 // ─── Metrics + circuit breakers ──────────────────────────────────────────────
 //
@@ -1267,7 +1306,7 @@ export function redactUpstreamDetail(text) {
 // (failed/aborted requests) so log lines for those don't carry a
 // misleading cache: {ratio: 0} that looks like a real cache miss.
 function cacheSummary(usage) {
-  if (!usage) return null;
+  if (!usage || usage.input === undefined) return null;
   // BUGFIX 2026-09-21: this divided cache_read by `usage.input` alone, which
   // is only correct while `input` still INCLUDES cache_read as a subset. The
   // caller passes the ALREADY-NORMALIZED usage from cacheBreakdownOf(), whose
@@ -1510,6 +1549,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   let streamOutcome;
   let streamLease;
   let usage = null;
+  let costMayHaveAdditionalEffects = false;
   let attemptRecorded = false;
   let upstreamStatus;
   let upstreamRequestIdForDiagnostics;
@@ -1596,6 +1636,9 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // gateway/reseller. Never send another provider's credential to Google.
     const upstreamOrigin = new URL(r.upstreamBaseURL);
     if (p === "gemini-generate" && outgoingBody?.systemInstruction && !outgoingBody.cachedContent && upstreamOrigin.protocol === "https:" && upstreamOrigin.hostname === "generativelanguage.googleapis.com") {
+      // Cache creation can incur an independent provider effect even if
+      // its response is lost: the token estimator cannot certify all cost.
+      costMayHaveAdditionalEffects = true;
       try {
         const cachedContentName = await getOrCreateCachedContent({
           model: r.upstreamModel || model,
@@ -1685,6 +1728,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       // Preserve genuine reported usage even when the provider returned an
       // error payload under HTTP 2xx. Do not invent usage for truncated JSON.
       if (!parseFailure) { try { usage = usageOf(parsed); } catch {} }
+      if (p === "openai-responses" && ["queued", "in_progress"].includes(parsed?.status)) costMayHaveAdditionalEffects = true;
       if (response.ok) {
         const failure = !text.trim() ? "upstream_nonstream_empty_body" : parseFailure ? "upstream_nonstream_invalid_json" : nonstreamFailure(p, parsed, outgoingBody);
         if (failure) {
@@ -1813,7 +1857,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // Bill at the pricing regime in force when the request STARTED (see
     // costOf's 3rd arg), and stamp the matched time-tier name on the log line
     // so a peak/off-peak dispute can be settled from logs alone.
-    const estimatedCost = costOf(r, usage, started);
+    const { estimatedCost, costBasis } = costObservation(r, usage, started, response.ok && !costMayHaveAdditionalEffects);
     const pricingTier = r.cost ? applyTimeTier(r.cost, scheduleOfRoute(r), started).tierName : null;
     // Feed metrics the SAME normalized (protocol-corrected) token
     // breakdown costOf() just billed against, not the raw usageOf()
@@ -1825,8 +1869,8 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     const normalizedUsage = normalizedUsageOf(r, usage);
 
     if (response.ok) defer(recordBreakerSuccess(breakerId, model));
-    recordRequest(provider, model, response.status, latencyMs, ttft, normalizedUsage, estimatedCost, isFallback);
-    log({ requestId: id, model, protocol: p, provider, routeIndex, ...(routeEvidence ? { routeEvidence } : {}), upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, status: response.status, latencyMs, ttftMs: ttft, firstByteMs, firstVisibleMs, streamTerminal: streamOutcome?.snapshot().terminal, streamFinishReason: streamOutcome?.snapshot().finishReason, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, pricingTier, isFallback });
+    recordRequest(provider, model, response.status, latencyMs, ttft, normalizedUsage, estimatedCost, isFallback, costBasis);
+    log({ requestId: id, model, protocol: p, provider, routeIndex, ...(routeEvidence ? { routeEvidence } : {}), upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, status: response.status, latencyMs, ttftMs: ttft, firstByteMs, firstVisibleMs, streamTerminal: streamOutcome?.snapshot().terminal, streamFinishReason: streamOutcome?.snapshot().finishReason, usage: normalizedUsage, cache: cacheSummary(normalizedUsage), estimatedCost, costBasis, pricingTier, isFallback });
   } catch (e) {
     // The 5xx/429 branch records the failure before throwing so it can retain
     // the real upstream status. Only network-level failures reach this catch
@@ -1835,7 +1879,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // If a provider already returned real usage before truncation, account
     // for those reported tokens even though the response itself failed.
     const failedUsage = normalizedUsageOf(r, usage) ?? null;
-    const failedCost = usage ? costOf(r, usage, started) : null;
+    const { estimatedCost: failedCost, costBasis: failedCostBasis } = costObservation(r, usage, started, false);
     const abortReason = upstreamAbort.reason();
     if (abortReason === "client") {
       if (e instanceof Error) e.clientDisconnected = true;
@@ -1844,17 +1888,17 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
       // breaker failure and no upstream error: the provider did nothing
       // wrong, and counting client aborts against it opened breakers on
       // healthy providers and polluted upstream_errors.
-      if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
+      if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback, failedCostBasis);
     } else if (abortReason === "deadline") {
       // The shared fallback-chain budget expired, not the provider's own
       // allotted timeout. Keep any real usage and the attempt count, but do
       // not trip the breaker or mark a healthy provider as an upstream error.
       if (e instanceof Error) e.gatewayDeadlineExceeded = true;
-      if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
+      if (!attemptRecorded) recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback, failedCostBasis);
     } else if (!e.retryable && !e.configError) {
       defer(recordBreakerFailure(breakerId, model));
       recordUpstreamError(provider, model);
-      recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback);
+      recordRequest(provider, model, 0, Date.now() - started, ttft, failedUsage, failedCost, isFallback, failedCostBasis);
     } else if (e.configError) {
       // Config errors are deterministic GATEWAY-side problems (missing
       // secret / invalid upstream URL): count the attempt for observability
@@ -1868,7 +1912,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     if (!res.headersSent) {
       for (const name of res.getHeaderNames()) if (forwardableResponseHeader(name) || name === "x-upstream-request-id" || ROUTE_EVIDENCE_HEADERS.includes(name)) res.removeHeader(name);
     }
-    console.error(JSON.stringify({ type: "upstream_attempt_failed", requestId: id, model, protocol: p, provider, routeIndex, ...(routeEvidence ? { routeEvidence } : {}), upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, elapsedMs: Date.now() - started, firstByteMs, ttftMs: ttft, firstVisibleMs, abortReason, streamOutcome: e.streamOutcome ?? null, headersSent: res.headersSent }));
+    console.error(JSON.stringify({ type: "upstream_attempt_failed", requestId: id, model, protocol: p, provider, routeIndex, ...(routeEvidence ? { routeEvidence } : {}), upstreamStatus, upstreamRequestId: upstreamRequestIdForDiagnostics, elapsedMs: Date.now() - started, firstByteMs, ttftMs: ttft, firstVisibleMs, abortReason, streamOutcome: e.streamOutcome ?? null, headersSent: res.headersSent, estimatedCost: failedCost, costBasis: failedCostBasis }));
     throw e;
   } finally {
     upstreamAbort.cleanup();
