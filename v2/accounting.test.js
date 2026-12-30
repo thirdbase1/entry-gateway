@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createBoundedAccounting } from "./accounting.js";
 const hash = v=>createHash("sha256").update(v).digest("hex");
-const authority="fixture", route=hash("route"), revision=hash("revision"), tariff=hash("tariff"), scope=hash("scope");
+const authority="fixture", providerAccount=hash("provider-account"), route=hash("route"), revision=hash("revision"), tariff=hash("tariff"), scope=hash("scope");
 const request={content:"a"};
 const binding={authority,route,revision,tariff,requestDigest:hash(JSON.stringify(request)),mode:"paid",request};
 function fixture(maxProviderNano="10",maxChargeNano="20",store={}) {
   let dispatches=0;
-  const engine=createBoundedAccounting({store,contracts:[{authority,route,revision,tariff,
+  const engine=createBoundedAccounting({store,contracts:[{authority,providerAccount,route,revision,tariff,
     quote:r=>({requestDigest:hash(JSON.stringify(r)),maxProviderNano,maxChargeNano}),
     dispatch:async r=>{dispatches++;assert.equal(r.content,"a");assert.ok(Object.isFrozen(r));return {receipt:null};},
     verify:async ()=>null}]});

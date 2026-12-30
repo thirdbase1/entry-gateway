@@ -29,7 +29,7 @@ test("bounded v2 accounting against isolated PostgreSQL", {skip:!port}, async ()
     try { await fenceDdl.unsafe(await readFile(new URL("../migrations/0007-v2-dispatch-fence.sql",import.meta.url),"utf8")); } finally { fenceDdl.release(); }
     const scope = hash("owner"), other=hash("other"), freeScope=hash("free");
     await sql`insert into gw_v2_budgets(scope,provider_cap,charge_cap) values (${scope},100,200),(${other},100,200),(${freeScope},0,0)`;
-    const route = hash("route"), revision=hash("rev"), tariff=hash("tariff"), authority="fixture";
+    const providerAccount=hash("provider-account"), route = hash("route"), revision=hash("rev"), tariff=hash("tariff"), authority="fixture";
     const issued=new Set();
     let dispatches=0, receipts=new Map(), behavior="success";
     const store=createAccountingStore((text,args)=>sql.unsafe(text,args));
@@ -37,7 +37,23 @@ test("bounded v2 accounting against isolated PostgreSQL", {skip:!port}, async ()
     assert.equal((await store.lookup(legacy)).dispatchGranted,true);
     assert.equal(await store.grantDispatch(legacy),"not_reserved");
     assert.equal(await store.settle({...legacy,receiptHash:hash("late-legacy-refusal"),providerNano:"0",chargeNano:"0",state:"refused_before_dispatch"}),"unresolved");
-    const make = (db=store)=>createBoundedAccounting({store:db,contracts:[{authority,route,revision,tariff,
+    // 0008 must reject unknown historical account mapping and preserve all
+    // existing data. Remove only the synthetic fixture row after verification.
+    const aggregateDDL=await readFile(new URL("../migrations/0008-v2-provider-account-cap.sql",import.meta.url),"utf8");
+    const badMigration=await sql.reserve();
+    try {
+      await assert.rejects(badMigration.unsafe(aggregateDDL),/v2_provider_account_binding_required/);
+      await badMigration.unsafe("ROLLBACK");
+    } finally { badMigration.release(); }
+    assert.equal((await store.lookup(legacy)).dispatchGranted,true);
+    const [oldBalance]=await sql`select provider_held_spent from gw_v2_budgets where scope=${oldScope}`;
+    assert.equal(oldBalance.provider_held_spent,"10");
+    await sql`delete from gw_v2_operations where scope=${oldScope}`;
+    await sql`delete from gw_v2_budgets where scope=${oldScope}`;
+    const goodMigration=await sql.reserve();
+    try { await goodMigration.unsafe(aggregateDDL); } finally { goodMigration.release(); }
+    await sql`insert into gw_v2_provider_accounts(account,provider_cap) values (${providerAccount},100000)`;
+    const make = (db=store, account=providerAccount, routeId=route)=>createBoundedAccounting({store:db,contracts:[{authority,providerAccount:account,route:routeId,revision,tariff,
       quote: request=>({requestDigest:hash(JSON.stringify(request)),maxProviderNano:request.free?"0":"10",maxChargeNano:request.free?"0":"20"}),
       async dispatch(request,{attempt,operationHash,quote}) {
         dispatches++;
@@ -237,6 +253,62 @@ test("bounded v2 accounting against isolated PostgreSQL", {skip:!port}, async ()
     const grants=await Promise.all(Array.from({length:40},()=>store.grantDispatch(singleGrant)));
     assert.equal(grants.filter(x=>x===singleGrant.attempt).length,1);
     assert.equal(grants.filter(x=>x==="not_reserved").length,39);
+    // Shared account cap spans distinct scopes and distinct routes (even
+    // distinct contracts), not only the per-scope cap.
+    const aggregateAccount=hash("aggregate-provider"), isolatedAccount=hash("separate-provider"), unregistered=hash("unknown-provider");
+    const scopeA=hash("aggregate-a"),scopeB=hash("aggregate-b"),scopeC=hash("aggregate-c");
+    const routeB=hash("route-b");
+    await sql`insert into gw_v2_provider_accounts(account,provider_cap) values (${aggregateAccount},100),(${isolatedAccount},10)`;
+    await sql`insert into gw_v2_budgets(scope,provider_cap,charge_cap) values (${scopeA},1000,2000),(${scopeB},1000,2000),(${scopeC},1000,2000)`;
+    const first=make(store,aggregateAccount), second=make(store,aggregateAccount,routeB), separate=make(store,isolatedAccount);
+    const fqA=first.issue({...binding,providerAccount:isolatedAccount}), fqB=second.issue({...binding,route:routeB}), fqC=separate.issue(binding);
+    assert.equal(fqA.providerAccount,aggregateAccount);
+    assert.notEqual(fqA.quoteDigest,fqC.quoteDigest);
+    const absent=make(store,unregistered), absentQuote=absent.issue(binding);
+    assert.equal((await absent.execute({scope:scopeC,operationId:"unknown-provider-01",quote:absentQuote,request})).status,"provider_unenrolled");
+    behavior="throw";
+    const cross=Array.from({length:100},(_,i)=>({scope:i%2?scopeA:scopeB,operationId:"account-shared-"+String(i).padStart(5,"0"),quote:i%2?fqA:fqB,request,engine:i%2?first:second}));
+    const accountBefore=dispatches;
+    const crossResults=await Promise.all(cross.map(x=>x.engine.execute(x)));
+    assert.equal(crossResults.filter(x=>x.status==="unknown_outcome").length,10);
+    assert.equal(crossResults.filter(x=>x.status==="provider_budget").length,90);
+    assert.equal(dispatches-accountBefore,10);
+    assert.equal((await separate.execute({scope:scopeC,operationId:"isolated-provider-01",quote:fqC,request})).status,"unknown_outcome");
+    const [sharedFull]=await sql`select * from gw_v2_provider_accounts where account=${aggregateAccount}`;
+    assert.equal(sharedFull.provider_held_spent,"100");
+    for(const [i,x] of cross.entries()){
+      if(crossResults[i].status!=="unknown_outcome") continue;
+      const key=createHash("sha256").update("entry-v2-operation:").update(JSON.stringify([x.scope,x.operationId])).digest("hex");
+      const receipt=receipts.get(key);
+      assert.equal(await separate.settle({...x,quote:fqC,rawReceipt:receipt}),"unresolved");
+      assert.equal(await x.engine.settle({...x,rawReceipt:receipt}),"settled");
+      assert.equal(await x.engine.settle({...x,rawReceipt:receipt}),"settled");
+    }
+    // Receipt identity is unique across the authority, including separate
+    // accounts. A verifier returning a colliding upstream ID cannot settle
+    // an otherwise correctly bound operation or release its account hold.
+    const winnerIndex=crossResults.findIndex(x=>x.status==="unknown_outcome");
+    const winner=cross[winnerIndex];
+    const winnerHash=createHash("sha256").update("entry-v2-operation:").update(JSON.stringify([winner.scope,winner.operationId])).digest("hex");
+    const isolatedHash=createHash("sha256").update("entry-v2-operation:").update(JSON.stringify([scopeC,"isolated-provider-01"])).digest("hex");
+    const collision={...receipts.get(isolatedHash),receiptId:receipts.get(winnerHash).receiptId};
+    issued.add(collision);
+    assert.equal(await separate.settle({scope:scopeC,operationId:"isolated-provider-01",quote:fqC,rawReceipt:collision}),"conflict");
+    assert.equal((await store.lookup({scope:scopeC,operationHash:isolatedHash,quoteDigest:fqC.quoteDigest})).state,"held");
+    const [sharedSpent]=await sql`select * from gw_v2_provider_accounts where account=${aggregateAccount}`;
+    assert.equal(sharedSpent.provider_held_spent,"40");
+    const [otherSpent]=await sql`select * from gw_v2_provider_accounts where account=${isolatedAccount}`;
+    assert.equal(otherSpent.provider_held_spent,"10");
+    const postSettle=await Promise.all(Array.from({length:70},(_,i)=>first.execute({scope:scopeA,operationId:"account-after-"+String(i).padStart(5,"0"),quote:fqA,request})));
+    assert.equal(postSettle.filter(x=>x.status==="unknown_outcome").length,6);
+    assert.equal(postSettle.filter(x=>x.status==="provider_budget").length,64);
+    // Reaching the aggregate cap never oversubscribes it.
+    const [sharedStillFull]=await sql`select provider_held_spent from gw_v2_provider_accounts where account=${aggregateAccount}`;
+    assert.equal(sharedStillFull.provider_held_spent,"100");
+    const [scopeBefore]=await sql`select provider_held_spent from gw_v2_provider_accounts where account=${providerAccount}`;
+    assert.equal((await restarted.execute({scope:freeScope,operationId:"scope-cap-no-hold-01",quote:freshQuote,request})).status,"budget");
+    const [scopeAfter]=await sql`select provider_held_spent from gw_v2_provider_accounts where account=${providerAccount}`;
+    assert.equal(scopeAfter.provider_held_spent,scopeBefore.provider_held_spent);
     // Zero-cost operations cannot use a monetary cap to enforce rate or
     // storage limits. Explicitly demonstrate the missing separate gate.
     behavior="success";
@@ -248,6 +320,8 @@ test("bounded v2 accounting against isolated PostgreSQL", {skip:!port}, async ()
     assert.equal(zero.charge_held_spent,"0");
     const [invariant]=await sql`select count(*)::int n from gw_v2_budgets b where b.provider_held_spent<>(select coalesce(sum(case when state='held' then provider_max else provider_actual end),0) from gw_v2_operations where scope=b.scope) or b.charge_held_spent<>(select coalesce(sum(case when state='held' then charge_max else charge_actual end),0) from gw_v2_operations where scope=b.scope)`;
     assert.equal(invariant.n,0);
+    const [providerInvariant]=await sql`select count(*)::int n from gw_v2_provider_accounts a where a.provider_held_spent<>(select coalesce(sum(case when state='held' then provider_max else provider_actual end),0) from gw_v2_operations where provider_account=a.account)`;
+    assert.equal(providerInvariant.n,0);
   } finally {
     await restartedSql?.end();
     await sql?.end();

@@ -9,8 +9,8 @@ export function createAccountingStore(query) {
   }
   return Object.freeze({
     claim: ({scope,operationHash,attempt,quoteDigest,quote:q}) =>
-      one("SELECT public.gw_v2_claim($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::bigint,$12::bigint) AS result",
-        [scope,operationHash,attempt,quoteDigest,q.authority,q.route,q.revision,q.tariff,q.requestDigest,q.mode,q.maxProviderNano,q.maxChargeNano]),
+      one("SELECT public.gw_v2_claim($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::bigint,$12::bigint,$13) AS result",
+        [scope,operationHash,attempt,quoteDigest,q.authority,q.route,q.revision,q.tariff,q.requestDigest,q.mode,q.maxProviderNano,q.maxChargeNano,q.providerAccount]),
     grantDispatch: ({scope,operationHash,attempt,quoteDigest}) =>
       one("SELECT public.gw_v2_grant_dispatch($1,$2,$3::uuid,$4) AS result",[scope,operationHash,attempt,quoteDigest]),
     async lookup({scope,operationHash,quoteDigest}) {
