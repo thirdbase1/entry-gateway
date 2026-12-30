@@ -28,7 +28,7 @@ test("1,000 invalid amount forms, max boundary and explicit free/paid",()=>{
 });
 test("request is snapshotted before asynchronous claim acknowledgement",async()=>{
   let acknowledge;
-  const f=fixture("10","20",{claim:x=>new Promise(resolve=>acknowledge=()=>resolve(x.attempt)),lookup:async()=>null});
+  const f=fixture("10","20",{claim:x=>new Promise(resolve=>acknowledge=()=>resolve(x.attempt)),grantDispatch:async x=>x.attempt,lookup:async()=>null});
   const mutable={content:"a"};
   const quote=f.engine.issue({...binding,request:mutable});
   const pending=f.engine.execute({scope,operationId:"immutable-request-01",quote,request:mutable});
@@ -43,6 +43,15 @@ test("unconfirmed or rejected admission never dispatches",async()=>{
     const f=fixture("10","20",{claim:async()=>status});
     const quote=f.engine.issue(binding);
     assert.equal((await f.engine.execute({scope,operationId:"rejected-operation-01",quote,request})).status,status);
+    assert.equal(f.dispatches(),0);
+  }
+});
+
+test("rejected or lost dispatch grant never dispatches",async()=>{
+  for (const grantDispatch of [async()=> "not_reserved",async()=>{throw Error("ack lost");},async()=>null]){
+    const f=fixture("10","20",{claim:async x=>x.attempt,grantDispatch});
+    const quote=f.engine.issue(binding);
+    assert.ok(["unknown_dispatch_grant","dispatch_denied"].includes((await f.engine.execute({scope,operationId:"grant-rejected-0001",quote,request})).status));
     assert.equal(f.dispatches(),0);
   }
 });

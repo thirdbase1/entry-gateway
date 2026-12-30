@@ -27,14 +27,29 @@ verified enforceable provider spend and immutable retail quote bounds.
   claims still require separate concurrency, rate and durable storage limits;
   the monetary ledger cannot throttle them.
 - One unique scoped operation and positively acknowledged durable attempt
-  admission are required before a provider effect. A lost acknowledgement
-  never authorizes a second call. A changed quote, request or route conflicts.
+  reservation and a separate atomic dispatch grant are required before any
+  provider effect. The grant transitions a still-held reservation once only,
+  under the same scope lock used by settlement. Reconciliation that releases
+  a verified refusal before the grant wins permanently; an awaiting worker
+  cannot dispatch afterwards. A lost grant acknowledgment holds the entire
+  reservation, never authorizes another dispatch, and is not treated as
+  proof of non-execution. A changed quote, request or route conflicts.
   JSON input is snapshotted before the asynchronous reservation.
 - Settlement requires a trusted server-only adapter verifier for an
   authoritative terminal receipt, bound to the exact operation, attempt and
   quote. The verifier also calculates the actual customer charge from the exact
   immutable tariff; it must not trust a client-reported charge. A durable
-  verified refusal before dispatch may release a zero charge. Merely receiving
+  verified refusal before the local grant may release a zero charge. Once
+  granted, even a verifier-accepted refusal cannot release a hold: the
+  authorized worker might still dispatch. Supporting post-grant refusal
+  requires a proven irrevocable remote attempt fence; no such provider
+  contract is enrolled and this implementation rejects that transition.
+  A successful or known failed terminal receipt after the grant must be
+  proof of the exact attempt's actual charge and irreversible terminal
+  outcome, including upstream idempotency/no subsequent billable effect
+  for that attempt; a verifier that relabels unexecuted absence as known
+  failure is invalid. Terminal success/failure before grant is rejected.
+  Merely receiving
   a 4xx, partial usage, timeout, disconnect, missing usage or a failed request
   does not provide that proof. Unknown outcomes retain the full hold; there
   is no timer-based release. Exact duplicate settlement is read-idempotent,
@@ -52,8 +67,14 @@ verified enforceable provider spend and immutable retail quote bounds.
 - Use a dedicated isolated database, separate migration role and narrowly
   privileged runtime boundary. Migration revokes public table/function
   access; a production role/grant and adapter receipt-verification audit are
-  still required before wiring. No runtime DDL, provider credentials or
-  production activation is performed here.
+  still required before wiring. Apply 0006 then additive 0007 in isolated
+  infrastructure only. Any pre-existing holds under 0006 are conservatively
+  classified as already granted because their history is unknown; they
+  cannot be re-granted or zero-released as refusals. Quiesce and fence every
+  old pre-grant worker before any real cutover: a legacy binary that ignores
+  dispatch grants cannot safely coexist with this ledger protocol. No
+  runtime DDL, provider credentials or production activation is performed
+  here.
 
 ## Tests
 
@@ -67,7 +88,10 @@ fixture). No production dependency or remote provider is needed.
 
 Proof covers 100 competing paid claims at ten-claim caps, repeat claims,
 40 callers of one operation, unknown partial outcomes, exact late receipts,
-settlement replay, claim/binding acknowledgement loss, receipt collision and
+settlement replay, claim/binding acknowledgment loss, dispatch-grant loss,
+forced reconciliation-before-grant, post-grant refusal rejection, 50 concurrent
+grant/refusal races, 40 simultaneous grant attempts for one reservation, exact
+identity mismatch, migration of an existing unknown hold, receipt collision and
 over-bound rejection, explicit free/paid behavior and ledger conservation.
 A fresh engine and SQL pool reissue the exact quote and settle only verified
 late receipts; malformed verifier-returned amounts leave holds unchanged.
