@@ -11,7 +11,7 @@
     "start": "node server.js",
     "test": "node --test *.test.js",
     "test:security": "node --test security.test.js",
-    "test:v2": "node --test v2-route-registry.test.js v2-native-response.test.js v2/accounting.test.js && node gateway-v2-conformance.mjs ./v2/local-server.js 1000 32 && node gateway-v2-conformance.mjs ./v2/local-server.js 1000 64",
+    "test:v2": "node --test v2-route-registry.test.js v2-native-response.test.js native-request-v2.test.js v2/accounting.test.js && node gateway-v2-conformance.mjs ./v2/local-server.js 1000 32 && node gateway-v2-conformance.mjs ./v2/local-server.js 1000 64",
     "test:v2:accounting": "node --test v2/accounting.test.js",
     "deploy:cloudflare": "wrangler deploy",
     "dev:cloudflare": "wrangler dev"

@@ -47,6 +47,7 @@ import {
 const LOCAL_V2_REGISTRY = process.env.NODE_ENV === "test" && typeof import.meta.url === "string" && import.meta.url.endsWith("?entry-gateway-v2-registry");
 const createRouteRegistry = LOCAL_V2_REGISTRY ? (await import("./v2/route-registry.js")).createRouteRegistry : null;
 const forwardNativeResponse = LOCAL_V2_REGISTRY ? (await import("./v2/native-response.js")).forwardNativeResponse : null;
+const nativeRequest = LOCAL_V2_REGISTRY ? await import("./v2/native-request.js") : null;
 const v2Snapshots = new WeakMap();
 
 // Cloudflare Workers detection: on Workers the Node http server is provided
@@ -1588,59 +1589,67 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
   try {
     if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason;
 
-    // CRITICAL: the client sends OUR public model id (e.g. "hy3", or an alias
-    // such as "claude-haiku-5-5"), but the upstream provider may expose that
-    // model under a different literal string (e.g. Opencode Zen's real id is
-    // "hy3-free"). r.upstreamModel carries the real id when configured; when
-    // absent, the route's own canonical id is the upstream id. Either way the
-    // client-facing id must NEVER reach the upstream -- with an alias and no
-    // upstreamModel, forwarding req.body unchanged used to 404 upstream with
-    // the alias as the model. Substitute in every protocol that carries a
-    // model in the body.
-    const upstreamModel = r.upstreamModel || r.id;
-    let outgoingBody =
-      p !== "gemini-generate" && upstreamModel !== req.body?.model
-        ? { ...req.body, model: upstreamModel }
-        : req.body;
-    // Normalize the canonical reasoning_effort for this exact fallback route.
-    outgoingBody = applyReasoningConfig(outgoingBody, r, p);
-    outgoingBody = normalizeMistralCacheRequest(outgoingBody, r, p);
+    let outgoingBody;
+    if (nativeRequest) {
+      outgoingBody = nativeRequest.prepareNativeRequest({ route: r, protocol: p, model, body: req.body }, {
+        applyReasoningConfig, normalizeMistralCacheRequest, needsSessionAffinity, derivePromptCacheKey,
+      });
+    } else {
+      // CRITICAL: the client sends OUR public model id (e.g. "hy3", or an alias
+      // such as "claude-haiku-5-5"), but the upstream provider may expose that
+      // model under a different literal string (e.g. Opencode Zen's real id is
+      // "hy3-free"). r.upstreamModel carries the real id when configured; when
+      // absent, the route's own canonical id is the upstream id. Either way the
+      // client-facing id must NEVER reach the upstream -- with an alias and no
+      // upstreamModel, forwarding req.body unchanged used to 404 upstream with
+      // the alias as the model. Substitute in every protocol that carries a
+      // model in the body.
+      const upstreamModel = r.upstreamModel || r.id;
+      outgoingBody =
+        p !== "gemini-generate" && upstreamModel !== req.body?.model
+          ? { ...req.body, model: upstreamModel }
+          : req.body;
+      // Normalize the canonical reasoning_effort for this exact fallback route.
+      outgoingBody = applyReasoningConfig(outgoingBody, r, p);
+      outgoingBody = normalizeMistralCacheRequest(outgoingBody, r, p);
 
-    // DPHN's OpenAI-compatible endpoint rejects an empty `tools` array and
-    // rejects `tool_choice` when no tools are present. The AI SDK can emit
-    // those fields for a normal text-only turn, so normalize the no-tools
-    // shape before forwarding. Keep non-empty tool calls unchanged.
-    if (p === "openai-chat" && Array.isArray(outgoingBody?.tools) && outgoingBody.tools.length === 0) {
-      const { tools: _tools, tool_choice: _toolChoice, ...withoutEmptyTools } = outgoingBody;
-      outgoingBody = withoutEmptyTools;
-    }
+      // DPHN's OpenAI-compatible endpoint rejects an empty `tools` array and
+      // rejects `tool_choice` when no tools are present. The AI SDK can emit
+      // those fields for a normal text-only turn, so normalize the no-tools
+      // shape before forwarding. Keep non-empty tool calls unchanged.
+      if (p === "openai-chat" && Array.isArray(outgoingBody?.tools) && outgoingBody.tools.length === 0) {
+        const { tools: _tools, tool_choice: _toolChoice, ...withoutEmptyTools } = outgoingBody;
+        outgoingBody = withoutEmptyTools;
+      }
 
-    // Pin gpt-5.6-family FreeModel requests, AND every api.b.ai-hosted model
-    // (deepseek-v4-flash-vision-exp, glm-5.3-flash, qwen3.8-flash -- added
-    // 2026-08-28), to a stable per-session cache key so best-effort implicit
-    // caching has a real chance of hitting on every step, not just when luck
-    // lands us on the same backend machine.
-    //
-    // Found 2026-08-28: confirmed live (two sequential direct calls via the
-    // admin reasoning-probe route, same >1024-token prefix) that all three
-    // api.b.ai models DO cache correctly when repeat requests land on the
-    // same backend -- cached_tokens went from 0 to ~2048/1920 on the second
-    // call. So "these models don't cache in production" is the exact same
-    // root cause as the gpt-5.6 bug this key was built for: nothing sent a
-    // session-affinity hint, so concurrent real users' requests scatter
-    // across api.b.ai's backend replicas instead of reliably landing warm.
-    // Matched by upstreamBaseURL rather than by provider, since api.b.ai's
-    // three routes are labelled with three different provider values
-    // (deepseek/zai/qwen, matching each model's real creator for pricing
-    // purposes) despite sharing one physical backend that needs the same
-    // affinity treatment.
-    //
-    // Scoped to openai-chat only (not blanket-applied) since that protocol
-    // label is also used for Claude routes proxied through a translation
-    // layer that may not tolerate -- or even want -- an OpenAI-specific field.
-    if (p === "openai-chat" && needsSessionAffinity(r.provider, model, r.upstreamBaseURL) && !outgoingBody.prompt_cache_key) {
-      const cacheKey = derivePromptCacheKey(req.body);
-      if (cacheKey) outgoingBody = { ...outgoingBody, prompt_cache_key: cacheKey };
+      // Pin gpt-5.6-family FreeModel requests, AND every api.b.ai-hosted model
+      // (deepseek-v4-flash-vision-exp, glm-5.3-flash, qwen3.8-flash -- added
+      // 2026-08-28), to a stable per-session cache key so best-effort implicit
+      // caching has a real chance of hitting on every step, not just when luck
+      // lands us on the same backend machine.
+      //
+      // Found 2026-08-28: confirmed live (two sequential direct calls via the
+      // admin reasoning-probe route, same >1024-token prefix) that all three
+      // api.b.ai models DO cache correctly when repeat requests land on the
+      // same backend -- cached_tokens went from 0 to ~2048/1920 on the second
+      // call. So "these models don't cache in production" is the exact same
+      // root cause as the gpt-5.6 bug this key was built for: nothing sent a
+      // session-affinity hint, so concurrent real users' requests scatter
+      // across api.b.ai's backend replicas instead of reliably landing warm.
+      // Matched by upstreamBaseURL rather than by provider, since api.b.ai's
+      // three routes are labelled with three different provider values
+      // (deepseek/zai/qwen, matching each model's real creator for pricing
+      // purposes) despite sharing one physical backend that needs the same
+      // affinity treatment.
+      //
+      // Scoped to openai-chat only (not blanket-applied) since that protocol
+      // label is also used for Claude routes proxied through a translation
+      // layer that may not tolerate -- or even want -- an OpenAI-specific field.
+      if (p === "openai-chat" && needsSessionAffinity(r.provider, model, r.upstreamBaseURL) && !outgoingBody.prompt_cache_key) {
+        const cacheKey = derivePromptCacheKey(req.body);
+        if (cacheKey) outgoingBody = { ...outgoingBody, prompt_cache_key: cacheKey };
+      }
+
     }
 
     // Transparent Gemini explicit context caching (see gemini-cache.js for
@@ -1677,9 +1686,9 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     }
 
     if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason;
-    const response = await fetch(upstreamUrl(r, p, model, action), {
+    const response = await fetch(nativeRequest ? nativeRequest.nativeRequestURL(r, p, model, action) : upstreamUrl(r, p, model, action), {
       method: "POST",
-      headers: headers(r, p),
+      headers: nativeRequest ? nativeRequest.nativeRequestHeaders(r, p, process.env[r.upstreamApiKeyEnv]) : headers(r, p),
       body: JSON.stringify(outgoingBody),
       signal: upstreamAbort.signal,
     });

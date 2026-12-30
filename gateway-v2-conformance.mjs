@@ -43,13 +43,20 @@ const frames = {
   "anthropic-messages":[frame({type:"message_start",message:{usage:{input_tokens:10}}}),frame({type:"content_block_delta",delta:{type:"text_delta",text:"fixture"}}),frame({type:"message_delta",delta:{stop_reason:"end_turn"},usage:{output_tokens:5}}),frame({type:"message_stop"})],
   "gemini-generate":[frame({candidates:[{content:{parts:[{text:"fixture"}]}}]}),frame({candidates:[{finishReason:"STOP"}],usageMetadata:{promptTokenCount:10,candidatesTokenCount:5}})],
 };
+const requestContracts = new Map();
 const hits = new Map(); let releaseHold, hold = new Promise(r=>releaseHold=r); let upstreamActive=0, peakUpstream=0;
 const upstream = http.createServer(async (req,res) => {
   const [,scenario,protocol] = req.url.split("/");
   hits.set(scenario,(hits.get(scenario)||0)+1);
   upstreamActive++; peakUpstream=Math.max(peakUpstream,upstreamActive);
   res.once("close",()=>upstreamActive--);
-  for await (const _ of req) {} // fully consume synthetic request
+  if (scenario === "request-contract") {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requestContracts.set(protocol, { url: req.url, headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+  } else {
+    for await (const _ of req) {} // fully consume synthetic request
+  }
   if (scenario==="fail" || scenario==="free-fail") {res.writeHead(503,{"content-type":"application/json"});res.end('{"error":{"message":"fixture unavailable"}}');return;}
   if (!protocols.includes(protocol)) {res.writeHead(404);res.end();return;}
   if (["stream","truncate","cancel"].includes(scenario)) {
@@ -85,6 +92,13 @@ try {
     route("native-"+p,p,"ok"),route("stream-"+p,p,"stream"),route("unknown-"+p,p,"unknown"),route("load-"+p,p,"load"),
     route("fallback-"+p,p,"fail"),route("fallback-"+p,p,"ok",2)
   ]);
+  for (const p of protocols) {
+    const fixtureRoute = route("contract-" + p, p, "request-contract", 1, {input:1,output:2}, "native-" + p);
+    fixtureRoute.aliases = ["contract-alias-" + p];
+    if (p === "gemini-generate") fixtureRoute.authStyle = "x-goog-api-key";
+    if (p === "anthropic-messages") fixtureRoute.anthropicVersion = "2023-06-01";
+    routes.push(fixtureRoute);
+  }
   routes.push(route("free-only:free","openai-chat","free-fail",1,{input:0,output:0}),
     route("free-only","openai-chat","paid",2),
     route("identity","openai-chat","ok"),route("truncate","openai-chat","truncate"),
@@ -106,6 +120,24 @@ try {
     await check(p+" streaming",async()=>{const r=await request("stream-"+p,p,true);assert.equal(r.status,200);assert.equal(await r.text(),frames[p].join(""));});
     await check(p+" fallback",async()=>{const r=await request("fallback-"+p,p);assert.equal(r.status,200);assert.deepEqual(await r.json(),wire(p));});
     await check(p+" unknown usage",async()=>{const r=await request("unknown-"+p,p);assert.equal(r.status,200);await r.text();});
+  }
+  for (const p of protocols) {
+    await check(p+" native outbound request contract", async()=>{
+      const r=await request("contract-alias-"+p,p);
+      assert.equal(r.status,200);
+      await r.text();
+      const observed=requestContracts.get(p);
+      assert.ok(observed);
+      const endpoint=p==="openai-chat"?"/chat/completions":p==="openai-responses"?"/responses":p==="anthropic-messages"?"/messages":"/models/native-"+p+":generateContent";
+      assert.equal(observed.url,"/request-contract/"+p+endpoint);
+      assert.equal(observed.body.model,p==="gemini-generate"?undefined:"native-"+p);
+      const authHeader=p==="anthropic-messages"?"x-api-key":p==="gemini-generate"?"x-goog-api-key":"authorization";
+      assert.equal(observed.headers[authHeader],authHeader==="authorization"?"Bearer synthetic-only":"synthetic-only");
+      if(p==="anthropic-messages") assert.equal(observed.headers["anthropic-version"],"2023-06-01");
+      if(p==="gemini-generate") assert.equal(observed.body.contents[0].parts[0].text,"fixture");
+      if(p==="openai-responses") assert.equal(observed.body.input,"fixture");
+      if(p==="openai-chat"||p==="anthropic-messages") assert.equal(observed.body.messages[0].content,"fixture");
+    });
   }
   await check("free alias cannot reach paid fallback",async()=>{const old=hits.get("paid")||0;const r=await request("free-only:free");assert.notEqual(r.status,200);await r.text();assert.equal(hits.get("paid")||0,old);});
   await check("exact route evidence alias",async()=>{const cat=await (await fetch(base+"/v1/models",{headers:{authorization:"Bearer "+GW}})).json();const ev=cat.data.find(x=>x.id==="identity").route_evidence_by_protocol["openai-chat"];const r=await request("identity-alias");assert.equal(r.status,200);for(const [header,k] of [["route-identity","route_identity"],["route-revision","revision"],["tariff-identity","tariff_identity"]])assert.equal(r.headers.get("x-gateway-"+header),ev[k]);await r.text();});
