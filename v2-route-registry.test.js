@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
 import { createRouteRegistry } from "./v2/route-registry.js";
+import { installLoopbackDispatcher } from "./v2/test-loopback-dispatcher.js";
 
 const protocols = ["openai-chat", "openai-responses", "anthropic-messages", "gemini-generate"];
 const rates = { input: 1, output: 2, cache_read: 0.1, cache_write: 1 };
@@ -77,7 +78,7 @@ test("v2 entry exercises real authenticated Express routes against loopback fixt
       res.end(JSON.stringify({...native,usage:{input_tokens:10,output_tokens:2}}));
     });
   });
-  let v1,v2;
+  let v1,v2,restoreDispatcher;
   try {
     const port = await listen(upstream), base = `http://127.0.0.1:${port}`;
     // This test worker has its own process. Discard inherited provider and
@@ -89,6 +90,7 @@ test("v2 entry exercises real authenticated Express routes against loopback fixt
       route({id:"free-check",aliases:[],upstreamBaseURL:base,upstreamModel:"paid-forbidden",priority:2,cost:rates}),
       route({id:"redirect-test",aliases:[],upstreamBaseURL:base+"/redirect",upstreamModel:"redirect-test"}),
     ])});
+    restoreDispatcher=installLoopbackDispatcher();
     // Explicit v2 entry reuses v1's actual auth/proxy framework, only the
     // immutable candidate registry differs. No production-switch flag.
     v1=http.createServer((await import("./server.js?v1-parity-test")).default);
@@ -122,5 +124,30 @@ test("v2 entry exercises real authenticated Express routes against loopback fixt
     assert.equal(attempts,2002);
     const redirected = await run(ports[1],["/v1/chat/completions",{model:"redirect-test",messages:[{role:"user",content:"fixture"}]}]);
     assert.notEqual(redirected.status,200); assert.equal(forbiddenRedirectHits,0); assert.equal(attempts,2003);
-  } finally {close(v1);close(v2);close(upstream)}
+  } finally {close(v1);close(v2);close(upstream);await restoreDispatcher?.()}
+});
+test("loopback test dispatcher remains direct under inherited startup proxy",()=>{
+  const child=spawnSync(process.execPath,["--input-type=module","-e",`
+    import assert from "node:assert/strict";
+    import http from "node:http";
+    import {once} from "node:events";
+    import {installLoopbackDispatcher} from "./v2/test-loopback-dispatcher.js";
+    // Mimic the test workers: Node already initialized its fetch dispatcher.
+    for(const key of Object.keys(process.env))delete process.env[key];
+    const restore=installLoopbackDispatcher();
+    const server=http.createServer((req,res)=>res.end("fixture-direct"));
+    try{
+      server.listen(0,"127.0.0.1");await once(server,"listening");
+      const response=await fetch("http://127.0.0.1:"+server.address().port);
+      assert.equal(await response.text(),"fixture-direct");
+      // No DNS or remote connection: the dispatcher rejects this origin.
+      await assert.rejects(fetch("https://example.invalid/"),e=>
+        /test dispatcher permits only explicit loopback/.test(String(e.cause??e)));
+    }finally{
+      server.closeAllConnections();
+      await new Promise(resolve=>server.close(resolve));
+      await restore();
+    }
+  `],{cwd:new URL(".",import.meta.url),env:{NODE_USE_ENV_PROXY:"1",HTTP_PROXY:"http://127.0.0.1:1",HTTPS_PROXY:"http://127.0.0.1:1",NO_PROXY:"127.0.0.1"},encoding:"utf8",timeout:10000});
+  assert.equal(child.status,0,child.stderr);
 });

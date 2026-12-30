@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { forwardNativeResponse } from "./v2/native-response.js";
+import { installLoopbackDispatcher } from "./v2/test-loopback-dispatcher.js";
 
 const data = value => `data: ${typeof value === "string" ? value : JSON.stringify(value)}\n\n`;
 const body = data({ choices: [{ delta: { content: "hello 🌍" }, finish_reason: null }] }) + data({ choices: [{ delta: {}, finish_reason: "stop" }], usage: {prompt_tokens: 12,completion_tokens: 2} }) + data("[DONE]");
@@ -63,9 +64,11 @@ test("real v2 HTTP entry bounds oversized nonstream responses before commit",{ti
   const listen=server=>new Promise(resolve=>server.listen(0,"127.0.0.1",()=>resolve(server.address().port)));
   const close=server=>{server?.closeAllConnections?.();server?.close?.()};
   const block=Buffer.alloc(1024*1024,97);
-  let gateway;
+  let gateway,restoreDispatcher;
+  let upstreamHits=0;
   const upstream=http.createServer((req,res)=>{
     req.resume();req.on("end",()=>{
+      upstreamHits++;
       res.writeHead(200,{"content-type":"application/json"});
       const chunks=function*(){for(let n=0;n<33;n++)yield block};
       pipeline(Readable.from(chunks()),res).catch(()=>{});
@@ -75,12 +78,16 @@ test("real v2 HTTP entry bounds oversized nonstream responses before commit",{ti
     const port=await listen(upstream);
     for(const key of Object.keys(process.env))delete process.env[key];
     Object.assign(process.env,{NODE_ENV:"test",VERCEL:"1",GATEWAY_API_KEYS:"v2-response-size-fixture-key",METRICS_BEARER_KEY:"v2-response-size-metrics-key",MODEL_DISCOVERY_JSON:"[]",UPSTREAM_HOST_ALLOWLIST:"127.0.0.1",UPSTREAM_POOL_DISABLE:"1",FIXTURE:"fixture",REQUEST_LOG:"false",MODEL_ROUTES_JSON:JSON.stringify([{id:"large",protocol:"openai-chat",provider:"fixture",upstreamBaseURL:`http://127.0.0.1:${port}`,upstreamApiKeyEnv:"FIXTURE",cost:{input:1,output:2}}])});
+    restoreDispatcher=installLoopbackDispatcher();
     gateway=http.createServer((await import("./v2/local-server.js")).default);
     const gate=await listen(gateway);
     const response=await fetch(`http://127.0.0.1:${gate}/v1/chat/completions`,{method:"POST",headers:{authorization:"Bearer "+process.env.GATEWAY_API_KEYS,"content-type":"application/json"},body:JSON.stringify({model:"large",messages:[{role:"user",content:"fixture"}]}),signal:AbortSignal.timeout(10000)});
-    assert.notEqual(response.status,200);
-    assert.ok((await response.text()).length<4096);
-  } finally {close(gateway);close(upstream)}
+    assert.equal(response.status,502);
+    const errorBody=await response.text();
+    assert.ok(errorBody.length<4096);
+    assert.match(errorBody,/upstream_nonstream_body_too_large/);
+    assert.equal(upstreamHits,1);
+  } finally {close(gateway);close(upstream);await restoreDispatcher?.()}
 });
 
 
