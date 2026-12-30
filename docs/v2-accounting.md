@@ -8,7 +8,8 @@ verified enforceable provider spend and immutable retail quote bounds.
 ## Contract
 
 - A trusted server-selected adapter identifies an authority and exact opaque
-  route, revision and tariff hashes. It provides a canonical request digest,
+  route, revision and tariff hashes, plus an opaque provider-account hash
+  selected solely by the enrolled server contract, never the request. It provides a canonical request digest,
   maximum provider spend and maximum customer charge in decimal integer
   nano-USD strings. Configuration alone is not evidence of a hard upstream
   maximum. No current generic language provider is enrolled.
@@ -20,12 +21,20 @@ verified enforceable provider spend and immutable retail quote bounds.
   must be provisioned with the independent provider and customer cap ahead of
   time. Never accept cap or scope from a public request. Both cap counters
   atomically include held and settled spend **per authenticated scope**. The
-  provider-spend counter is not a provider-wide or account-wide aggregate: two
-  enrolled scopes on the same provider can each consume their own configured
-  maximum. A separate provider-account authority must enforce aggregate spend,
-  including all other traffic that shares those credentials. Zero-value free
-  claims still require separate concurrency, rate and durable storage limits;
-  the monetary ledger cannot throttle them.
+  provider-spend counter per scope is not a provider-wide aggregate. This
+  implementation adds a second independently provisioned provider-account
+  spend cap, atomically including all **enrolled v2** operations on its
+  opaque account binding across scopes/routes. Claim locks account then
+  scope; settlement derives account from the immutable operation and follows
+  the same lock order. Unknown outcomes retain both holds. The account cap
+  does not constrain v1 or any external traffic that bypasses this ledger.
+  Before activation an operator must prove distinct provider account hashes
+  never alias the same underlying shared spend pool and ensure all such
+  spending is covered (or exclusively allocated to v2). Never derive the
+  account binding from model slug, route id, caller, credential text, or a
+  provider estimate. Zero-value free claims still require separate
+  concurrency, rate and durable storage limits; monetary caps cannot
+  throttle them.
 - One unique scoped operation and positively acknowledged durable attempt
   reservation and a separate atomic dispatch grant are required before any
   provider effect. The grant transitions a still-held reservation once only,
@@ -53,7 +62,15 @@ verified enforceable provider spend and immutable retail quote bounds.
   a 4xx, partial usage, timeout, disconnect, missing usage or a failed request
   does not provide that proof. Unknown outcomes retain the full hold; there
   is no timer-based release. Exact duplicate settlement is read-idempotent,
-  reused receipt identity or changed amount is rejected. A late verified
+  reused receipt identity or changed amount is rejected. Receipt identity
+  is authority-global (authority plus verifier-returned receipt ID), not
+  scoped to the customer or provider account. Before enrollment an adapter
+  must prove those terminal IDs are unique for its entire authority, or
+  generate a stable authenticated account-qualified receipt identity from
+  independently verified upstream account and receipt identity. Never
+  namespace an unverified caller-supplied receipt or derive identity from
+  a guessed account. No automatic qualification or provider enrollment is
+  performed here. A late verified
   receipt can reconcile an already-held attempt, not retry it. A financial
   settlement is not a successful operation: execution returns the verified
   terminal outcome separately, and only a succeeded receipt can deliver a
@@ -67,8 +84,12 @@ verified enforceable provider spend and immutable retail quote bounds.
 - Use a dedicated isolated database, separate migration role and narrowly
   privileged runtime boundary. Migration revokes public table/function
   access; a production role/grant and adapter receipt-verification audit are
-  still required before wiring. Apply 0006 then additive 0007 in isolated
-  infrastructure only. Any pre-existing holds under 0006 are conservatively
+  still required before wiring. Apply 0006 then 0007 then 0008 in isolated
+  infrastructure only. 0008 requires an unused v2 operation ledger: it
+  rejects (without deleting or touching) existing rows rather than guessing
+  historical provider account identity. Any existing rows require an
+  independently audited mapping/backfill and migration design; no production
+  migration is authorized and the staged ledger is not enabled. Any pre-existing holds under 0006 are conservatively
   classified as already granted because their history is unknown; they
   cannot be re-granted or zero-released as refusals. Quiesce and fence every
   old pre-grant worker before any real cutover: a legacy binary that ignores
@@ -95,8 +116,13 @@ identity mismatch, migration of an existing unknown hold, receipt collision and
 over-bound rejection, explicit free/paid behavior and ledger conservation.
 A fresh engine and SQL pool reissue the exact quote and settle only verified
 late receipts; malformed verifier-returned amounts leave holds unchanged.
-Two scopes deliberately consume independent caps for the same provider; 25
-unique free requests are admitted at zero monetary cap to show why this
-ledger cannot enforce a rate limit. These are explicit integration blockers,
-not features claimed to be present.
+Two scopes still have independent scope caps; 100 contenders across two
+scopes/routes sharing one account cap admit only ten, then exact late
+receipts reduce the aggregate hold to actual spend and admit six more,
+without cross-account leakage. An unbound account cannot dispatch; a
+separately enrolled account holds independently. Aggregate and per-scope
+conservation are checked. 25 unique free requests are admitted at zero
+monetary cap to show why rate protection is still required. External
+provider-wide charge enforcement and rate controls are integration
+blockers, not features claimed to be present.
 No claimed production scale or upstream guarantees.

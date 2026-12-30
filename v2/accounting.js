@@ -35,13 +35,13 @@ function token(v) {
 export function createBoundedAccounting({ contracts, store }) {
   const registry = new Map();
   for (const c of contracts) {
-    if (!label(c.authority) || !hex(c.route) || !hex(c.revision) || !hex(c.tariff) ||
+    if (!label(c.authority) || !hex(c.providerAccount) || !hex(c.route) || !hex(c.revision) || !hex(c.tariff) ||
         typeof c.quote !== "function" || typeof c.verify !== "function" || typeof c.dispatch !== "function")
       throw Error("invalid_contract");
     const key = [c.authority,c.route,c.revision,c.tariff].join(":");
     if (registry.has(key)) throw Error("duplicate_contract");
     // Copy only the declared contract identity and callable boundary.
-    registry.set(key, Object.freeze({authority:c.authority, route:c.route, revision:c.revision, tariff:c.tariff,
+    registry.set(key, Object.freeze({authority:c.authority, providerAccount:c.providerAccount, route:c.route, revision:c.revision, tariff:c.tariff,
       quote:c.quote, verify:c.verify, dispatch:c.dispatch}));
   }
   const issued = new WeakSet();
@@ -61,7 +61,7 @@ export function createBoundedAccounting({ contracts, store }) {
     const provider = nano(raw.maxProviderNano), customer = nano(raw.maxChargeNano);
     if (mode === "free" && (provider !== 0n || customer !== 0n)) throw Error("not_free");
     if (mode === "paid" && provider === 0n && customer === 0n) throw Error("use_free_quote");
-    const binding = { authority,route,revision,tariff,requestDigest,mode,
+    const binding = { authority,providerAccount:c.providerAccount,route,revision,tariff,requestDigest,mode,
       maxProviderNano:provider.toString(),maxChargeNano:customer.toString() };
     const q = Object.freeze({...binding, quoteDigest:digest("entry-v2-quote:",binding)});
     issued.add(q);
