@@ -124,6 +124,8 @@ Enable image generation only after following [the image generation guide](docs/I
 
 ## Development
 
+[Gateway v2 development](docs/GATEWAY-V2.md) describes the staged modular architecture and credential-free local conformance harness. The current production entry points are unchanged.
+
 ```sh
 npm test
 npm run test:security
