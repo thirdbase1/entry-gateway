@@ -80,6 +80,8 @@ export const usingDb = () => sql !== null;
 const DB_CIRCUIT_COOLDOWN_MS = 15_000;
 let dbCircuitOpenedAt = null;
 let schemaEnsuredAt = null; // re-checked once per cooldown window too
+let schemaCostCoverage = false;
+let schemaCostCoverageProbe = null;
 
 function isDbCircuitOpen() {
   if (dbCircuitOpenedAt === null) return false;
@@ -110,6 +112,20 @@ function dbUsable() {
 // CREATE TABLE IF NOT EXISTS is idempotent and cheap, so this is safe to
 // re-run on every cold start (memoized per warm instance) and to retry
 // again after a DB-circuit cooldown elapses.
+export async function detectMetricsCostCoverage(query) {
+  try {
+    const rows = await query`
+      SELECT count(*)::int = 4 AS ready
+      FROM pg_attribute
+      JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
+      WHERE attrelid IN (to_regclass('gw_metrics_buckets'), to_regclass('gw_metrics_daily'))
+        AND attname IN ('cost_priced_requests', 'cost_partial_requests')
+        AND attnum > 0 AND NOT attisdropped AND atttypid = 'bigint'::regtype AND attnotnull AND atthasdef
+        AND pg_get_expr(adbin, adrelid) IN ('0', '0::bigint', concat(chr(39), '0', chr(39), '::bigint'))
+    `;
+    return rows.length === 1 && rows[0].ready === true;
+  } catch { return false; }
+}
 async function ensureSchema(query = sql, signal) {
   if (schemaEnsuredAt !== null) return;
   signal?.throwIfAborted();
@@ -129,6 +145,8 @@ async function ensureSchema(query = sql, signal) {
       tokens_cache_write BIGINT NOT NULL DEFAULT 0,
       tokens_reasoning BIGINT NOT NULL DEFAULT 0,
       estimated_spend DOUBLE PRECISION NOT NULL DEFAULT 0,
+      cost_priced_requests BIGINT NOT NULL DEFAULT 0,
+      cost_partial_requests BIGINT NOT NULL DEFAULT 0,
       status_breakdown JSONB NOT NULL DEFAULT '{}'::jsonb,
       lat DOUBLE PRECISION[] NOT NULL DEFAULT '{}',
       ttft DOUBLE PRECISION[] NOT NULL DEFAULT '{}',
@@ -165,6 +183,8 @@ async function ensureSchema(query = sql, signal) {
       tokens_cache_write BIGINT NOT NULL DEFAULT 0,
       tokens_reasoning BIGINT NOT NULL DEFAULT 0,
       estimated_spend DOUBLE PRECISION NOT NULL DEFAULT 0,
+      cost_priced_requests BIGINT NOT NULL DEFAULT 0,
+      cost_partial_requests BIGINT NOT NULL DEFAULT 0,
       status_breakdown JSONB NOT NULL DEFAULT '{}'::jsonb,
       PRIMARY KEY (day, scope, name)
     )
@@ -214,6 +234,10 @@ async function ensureSchema(query = sql, signal) {
       expires_at_ms BIGINT
     )
   `;
+  signal?.throwIfAborted();
+  // Migration 0005 is explicit for existing installs. Old/mixed schemas
+  // keep receiving the original durable metrics writes, with coverage unknown.
+  schemaCostCoverage = await (schemaCostCoverageProbe ??= detectMetricsCostCoverage(query));
   signal?.throwIfAborted();
   schemaEnsuredAt = Date.now();
 }
@@ -287,8 +311,31 @@ function percentiles(arr) {
 // NaN the same way. The values originate from parsed upstream JSON, so this
 // is defensive input validation at the trust boundary, not paranoia.
 const num = (x) => (Number.isFinite(x) && x > 0 ? x : 0);
+const classifiedCost = (estimatedCost, basis, usage) => {
+  if (typeof estimatedCost !== "number" || !Number.isFinite(estimatedCost) || estimatedCost < 0) return { priced: 0, partial: 0 };
+  const knownInput = Number.isSafeInteger(usage?.input) && usage.input >= 0;
+  const knownOutput = Number.isSafeInteger(usage?.output) && usage.output >= 0;
+  return {
+    priced: basis === "complete_estimate" && knownInput && knownOutput ? 1 : 0,
+    partial: basis === "partial_lower_bound" && (knownInput || knownOutput) ? 1 : 0,
+  };
+};
+// Coverage counts describe estimates, not provider invoices. Historical or
+// old-version requests with no coverage counters remain unknown.
+export function costCoverage(requests, priced, partial) {
+  const count = value => value === undefined ? 0 : typeof value === "number" ? value :
+    typeof value === "string" && /^\d+$/.test(value) ? Number(value) : NaN;
+  const total = count(requests);
+  const a = count(priced), b = count(partial);
+  if (!Number.isSafeInteger(total) || total < 0 || !Number.isSafeInteger(a) || a < 0 || !Number.isSafeInteger(b) || b < 0 || a + b > total) return { completeEstimate: 0, partialLowerBound: 0, unknown: Number.isSafeInteger(total) && total > 0 ? total : 0 };
+  return { completeEstimate: a, partialLowerBound: b, unknown: total - a - b };
+}
 
-function bumpMem(bucket, status, latencyMs, ttftMs, usage, estimatedCost, isFallback) {
+
+function bumpMem(bucket, status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis) {
+  const coverage = classifiedCost(estimatedCost, basis, usage);
+  bucket.counters.costPriced = (bucket.counters.costPriced || 0) + coverage.priced;
+  bucket.counters.costPartial = (bucket.counters.costPartial || 0) + coverage.partial;
   if (usage) usage = { input: num(usage.input), output: num(usage.output), cache_read: num(usage.cache_read), cache_write: num(usage.cache_write), reasoning: num(usage.reasoning) };
   if (estimatedCost != null) estimatedCost = num(estimatedCost);
   if (latencyMs != null) latencyMs = num(latencyMs);
@@ -311,10 +358,10 @@ function bumpMem(bucket, status, latencyMs, ttftMs, usage, estimatedCost, isFall
   if (ttftMs != null) { bucket.ttft.push(ttftMs); if (bucket.ttft.length > MAX_SAMPLES) bucket.ttft.shift(); }
 }
 
-function recordRequestMem(provider, model, status, latencyMs, ttftMs, usage, estimatedCost, isFallback) {
-  bumpMem(memBucket("global:_"), status, latencyMs, ttftMs, usage, estimatedCost, isFallback);
-  bumpMem(memBucket(`provider:${provider}`), status, latencyMs, ttftMs, usage, estimatedCost, isFallback);
-  bumpMem(memBucket(`model:${model}`), status, latencyMs, ttftMs, usage, estimatedCost, isFallback);
+function recordRequestMem(provider, model, status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis) {
+  bumpMem(memBucket("global:_"), status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis);
+  bumpMem(memBucket(`provider:${provider}`), status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis);
+  bumpMem(memBucket(`model:${model}`), status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis);
   if (!mem.sets.has("providers")) mem.sets.set("providers", new Set());
   if (!mem.sets.has("models")) mem.sets.set("models", new Set());
   mem.sets.get("providers").add(provider);
@@ -349,7 +396,7 @@ const pendingLeases = new Map();  // leaseId -> { id, kind, expiresAtMs, ended }
 const pendingLeaseDeletes = new Set();
 
 function newDelta() {
-  return { requests: 0, r2xx: 0, r4xx: 0, r5xx: 0, upstreamErrors: 0, fallbacks: 0, tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }, spend: 0, statuses: {}, lat: [], ttft: [] };
+  return { requests: 0, r2xx: 0, r4xx: 0, r5xx: 0, upstreamErrors: 0, fallbacks: 0, costPriced: 0, costPartial: 0, tokens: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }, spend: 0, statuses: {}, lat: [], ttft: [] };
 }
 
 // Merges event delta b into accumulator a. Every numeric field passes the
@@ -362,6 +409,8 @@ function mergeDelta(a, b) {
   a.r5xx += b.r5xx;
   a.upstreamErrors += b.upstreamErrors;
   a.fallbacks += b.fallbacks;
+  a.costPriced += b.costPriced || 0;
+  a.costPartial += b.costPartial || 0;
   for (const k of ["input", "output", "cache_read", "cache_write", "reasoning"]) a.tokens[k] += b.tokens[k];
   a.spend += b.spend;
   for (const [code, n] of Object.entries(b.statuses)) a.statuses[code] = (a.statuses[code] || 0) + n;
@@ -369,8 +418,10 @@ function mergeDelta(a, b) {
   for (const v of b.ttft) a.ttft.push(v);
 }
 
-function requestDelta(status, latencyMs, ttftMs, usage, estimatedCost, isFallback) {
+function requestDelta(status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis) {
   const d = newDelta();
+  const coverage = classifiedCost(estimatedCost, basis, usage);
+  d.costPriced = coverage.priced; d.costPartial = coverage.partial;
   d.requests = 1;
   if (status >= 200 && status < 300) d.r2xx = 1;
   else if (status >= 400 && status < 500) d.r4xx = 1;
@@ -421,7 +472,7 @@ function enqueueDailyDelta(day, scope, name, d) {
 // and samples must be complete there too, not only in the ON CONFLICT
 // branch. lat/ttft are sliced in JS to MAX_SAMPLES for the insert branch;
 // the conflict branch slices in SQL because it must trim old + new together.
-export function buildBucketFlushStatement(scope, name, acc) {
+export function buildBucketFlushStatement(scope, name, acc, coverageEnabled = true) {
   const latSamples = acc.lat.slice(-MAX_SAMPLES);
   const ttftSamples = acc.ttft.slice(-MAX_SAMPLES);
   const params = [
@@ -446,17 +497,22 @@ export function buildBucketFlushStatement(scope, name, acc) {
     const pCount = params.push(count);
     sbExpr = `jsonb_set(${sbExpr}, ARRAY[$${pCode}::text], to_jsonb(COALESCE((${sbExpr} ->> $${pCode}::text)::bigint, 0) + $${pCount}::bigint))`;
   }
+  const coverageColumns = coverageEnabled ? ", cost_priced_requests, cost_partial_requests" : "";
+  const coverageValues = coverageEnabled ? `, $${params.push(acc.costPriced || 0)}::bigint, $${params.push(acc.costPartial || 0)}::bigint` : "";
+  const coverageUpdate = coverageEnabled ? `
+      cost_priced_requests = gw_metrics_buckets.cost_priced_requests + EXCLUDED.cost_priced_requests,
+      cost_partial_requests = gw_metrics_buckets.cost_partial_requests + EXCLUDED.cost_partial_requests,` : "";
   const text = `
     INSERT INTO gw_metrics_buckets (
       scope, name, requests, requests_2xx, requests_4xx, requests_5xx,
       upstream_errors, fallbacks, tokens_input, tokens_output,
       tokens_cache_read, tokens_cache_write, tokens_reasoning,
-      estimated_spend, status_breakdown, lat, ttft
+      estimated_spend, status_breakdown, lat, ttft${coverageColumns}
     ) VALUES (
       $1::text, $2::text, $3::bigint, $4::bigint, $5::bigint, $6::bigint,
       $7::bigint, $8::bigint, $9::bigint, $10::bigint,
       $11::bigint, $12::bigint, $13::bigint,
-      $14::double precision, ${sbInsertExpr}, $15::double precision[], $16::double precision[]
+      $14::double precision, ${sbInsertExpr}, $15::double precision[], $16::double precision[]${coverageValues}
     )
     ON CONFLICT (scope, name) DO UPDATE SET
       requests = gw_metrics_buckets.requests + EXCLUDED.requests,
@@ -470,7 +526,7 @@ export function buildBucketFlushStatement(scope, name, acc) {
       tokens_cache_read = gw_metrics_buckets.tokens_cache_read + EXCLUDED.tokens_cache_read,
       tokens_cache_write = gw_metrics_buckets.tokens_cache_write + EXCLUDED.tokens_cache_write,
       tokens_reasoning = gw_metrics_buckets.tokens_reasoning + EXCLUDED.tokens_reasoning,
-      estimated_spend = gw_metrics_buckets.estimated_spend + EXCLUDED.estimated_spend,
+      estimated_spend = gw_metrics_buckets.estimated_spend + EXCLUDED.estimated_spend,${coverageUpdate}
       status_breakdown = ${sbExpr},
       lat = CASE WHEN cardinality($15::double precision[]) > 0 THEN
         (gw_metrics_buckets.lat || $15::double precision[])[
@@ -486,7 +542,7 @@ export function buildBucketFlushStatement(scope, name, acc) {
   return { text, params };
 }
 
-export function buildDailyFlushStatement(day, scope, name, acc) {
+export function buildDailyFlushStatement(day, scope, name, acc, coverageEnabled = true) {
   const params = [
     day, scope, name,
     acc.requests, acc.r2xx, acc.r4xx, acc.r5xx, acc.upstreamErrors, acc.fallbacks,
@@ -508,15 +564,20 @@ export function buildDailyFlushStatement(day, scope, name, acc) {
     const pCount = params.push(count);
     sbExpr = `jsonb_set(${sbExpr}, ARRAY[$${pCode}::text], to_jsonb(COALESCE((${sbExpr} ->> $${pCode}::text)::bigint, 0) + $${pCount}::bigint))`;
   }
+  const coverageColumns = coverageEnabled ? ", cost_priced_requests, cost_partial_requests" : "";
+  const coverageValues = coverageEnabled ? `, $${params.push(acc.costPriced || 0)}::bigint, $${params.push(acc.costPartial || 0)}::bigint` : "";
+  const coverageUpdate = coverageEnabled ? `
+      cost_priced_requests = gw_metrics_daily.cost_priced_requests + EXCLUDED.cost_priced_requests,
+      cost_partial_requests = gw_metrics_daily.cost_partial_requests + EXCLUDED.cost_partial_requests,` : "";
   const text = `
     INSERT INTO gw_metrics_daily (
       day, scope, name, requests, requests_2xx, requests_4xx, requests_5xx,
       upstream_errors, fallbacks, tokens_input, tokens_output,
-      tokens_cache_read, tokens_cache_write, tokens_reasoning, estimated_spend, status_breakdown
+      tokens_cache_read, tokens_cache_write, tokens_reasoning, estimated_spend, status_breakdown${coverageColumns}
     ) VALUES (
       $1::date, $2::text, $3::text, $4::bigint, $5::bigint, $6::bigint, $7::bigint,
       $8::bigint, $9::bigint, $10::bigint, $11::bigint,
-      $12::bigint, $13::bigint, $14::bigint, $15::double precision, ${sbInsertExpr}
+      $12::bigint, $13::bigint, $14::bigint, $15::double precision, ${sbInsertExpr}${coverageValues}
     )
     ON CONFLICT (day, scope, name) DO UPDATE SET
       requests = gw_metrics_daily.requests + EXCLUDED.requests,
@@ -530,7 +591,7 @@ export function buildDailyFlushStatement(day, scope, name, acc) {
       tokens_cache_read = gw_metrics_daily.tokens_cache_read + EXCLUDED.tokens_cache_read,
       tokens_cache_write = gw_metrics_daily.tokens_cache_write + EXCLUDED.tokens_cache_write,
       tokens_reasoning = gw_metrics_daily.tokens_reasoning + EXCLUDED.tokens_reasoning,
-      estimated_spend = gw_metrics_daily.estimated_spend + EXCLUDED.estimated_spend,
+      estimated_spend = gw_metrics_daily.estimated_spend + EXCLUDED.estimated_spend,${coverageUpdate}
       status_breakdown = ${sbExpr}
   `;
   return { text, params };
@@ -576,6 +637,8 @@ function drainBucketDeltaToMem(scope, name, acc) {
   c.tokensCacheWrite = (c.tokensCacheWrite || 0) + acc.tokens.cache_write;
   c.tokensReasoning = (c.tokensReasoning || 0) + acc.tokens.reasoning;
   c.estimatedSpend = (c.estimatedSpend || 0) + acc.spend;
+  c.costPriced = (c.costPriced || 0) + (acc.costPriced || 0);
+  c.costPartial = (c.costPartial || 0) + (acc.costPartial || 0);
   for (const [code, n] of Object.entries(acc.statuses)) b.status[code] = (b.status[code] || 0) + n;
   for (const v of acc.lat) { b.lat.push(v); if (b.lat.length > MAX_SAMPLES) b.lat.shift(); }
   for (const v of acc.ttft) { b.ttft.push(v); if (b.ttft.length > MAX_SAMPLES) b.ttft.shift(); }
@@ -597,6 +660,8 @@ function drainDailyDeltaToMem(day, scope, name, acc) {
   b.tokensCacheWrite += acc.tokens.cache_write;
   b.tokensReasoning += acc.tokens.reasoning;
   b.estimatedSpend += acc.spend;
+  b.costPriced += acc.costPriced || 0;
+  b.costPartial += acc.costPartial || 0;
 }
 
 let flushChainTail = Promise.resolve();
@@ -642,12 +707,12 @@ async function performFlush() {
     const results = await Promise.allSettled([
       ...buckets.map(([key, acc]) => {
         const [scope, name] = key.split("|");
-        const stmt = buildBucketFlushStatement(scope, name, acc);
+        const stmt = buildBucketFlushStatement(scope, name, acc, schemaCostCoverage);
         return sql.query(stmt.text, stmt.params);
       }),
       ...daily.map(([key, acc]) => {
         const [day, scope, name] = key.split("|");
-        const stmt = buildDailyFlushStatement(day, scope, name, acc);
+        const stmt = buildDailyFlushStatement(day, scope, name, acc, schemaCostCoverage);
         return sql.query(stmt.text, stmt.params);
       }),
       ...buildLeaseFlushStatements(leaseUpserts, leaseDeletes).map((stmt) => sql.query(stmt.text, stmt.params)),
@@ -764,22 +829,22 @@ if (!ON_WORKERS) {
   setInterval(() => { if (pendingBuckets.size || pendingDaily.size || pendingLeases.size || pendingLeaseDeletes.size) void flushPendingWrites(); }, Math.max(200, METRICS_FLUSH_MS)).unref?.();
 }
 
-export function recordRequest(provider, model, status, latencyMs, ttftMs, usage, estimatedCost, isFallback) {
+export function recordRequest(provider, model, status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis) {
   provider = provider || "unknown";
   model = model || "unknown";
 
   if (!dbUsable()) {
-    recordRequestMem(provider, model, status, latencyMs, ttftMs, usage, estimatedCost, isFallback);
-    bumpDailyMem("global", "_", status, latencyMs, ttftMs, usage, estimatedCost, isFallback);
-    bumpDailyMem("provider", provider, status, latencyMs, ttftMs, usage, estimatedCost, isFallback);
-    bumpDailyMem("model", model, status, latencyMs, ttftMs, usage, estimatedCost, isFallback);
+    recordRequestMem(provider, model, status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis);
+    bumpDailyMem("global", "_", status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis);
+    bumpDailyMem("provider", provider, status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis);
+    bumpDailyMem("model", model, status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis);
     return;
   }
 
   // DB mode: synchronous merge into the batch accumulators -- zero DB
   // round-trips on the hot path. The caller registers flushPendingWrites()
   // (server.js does this once per request) for durability.
-  const d = requestDelta(status, latencyMs, ttftMs, usage, estimatedCost, isFallback);
+  const d = requestDelta(status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis);
   enqueueBucketDelta("global", "_", d);
   enqueueBucketDelta("provider", provider, d);
   enqueueBucketDelta("model", model, d);
@@ -838,14 +903,16 @@ function memDailyBucket(day, scope, name) {
   const key = `${day}|${scope}|${name}`;
   let b = mem.daily.get(key);
   if (!b) {
-    b = { requests: 0, requests2xx: 0, requests4xx: 0, requests5xx: 0, upstreamErrors: 0, fallbacks: 0, tokensInput: 0, tokensOutput: 0, tokensCacheRead: 0, tokensCacheWrite: 0, tokensReasoning: 0, estimatedSpend: 0 };
+    b = { requests: 0, requests2xx: 0, requests4xx: 0, requests5xx: 0, upstreamErrors: 0, fallbacks: 0, tokensInput: 0, tokensOutput: 0, tokensCacheRead: 0, tokensCacheWrite: 0, tokensReasoning: 0, estimatedSpend: 0, costPriced: 0, costPartial: 0 };
     mem.daily.set(key, b);
   }
   return b;
 }
 
-function bumpDailyMem(scope, name, status, latencyMs, ttftMs, usage, estimatedCost, isFallback) {
+function bumpDailyMem(scope, name, status, latencyMs, ttftMs, usage, estimatedCost, isFallback, basis) {
   const b = memDailyBucket(localDay(), scope, name);
+  const coverage = classifiedCost(estimatedCost, basis, usage);
+  b.costPriced += coverage.priced; b.costPartial += coverage.partial;
   b.requests += 1;
   if (status >= 200 && status < 300) b.requests2xx += 1;
   else if (status >= 400 && status < 500) b.requests4xx += 1;
@@ -1361,7 +1428,7 @@ function serializeFromDb(row) {
       requests: 0, requests2xx: 0, requests4xx: 0, requests5xx: 0,
       upstreamErrors: 0, fallbacks: 0,
       tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0, cacheHitRate: 0 },
-      estimatedSpend: 0, latency: percentiles([]), ttft: percentiles([]), statusBreakdown: {},
+      estimatedSpend: 0, costCoverage: costCoverage(0, 0, 0), latency: percentiles([]), ttft: percentiles([]), statusBreakdown: {},
     };
   }
   const input = Number(row.tokens_input) || 0;
@@ -1385,6 +1452,7 @@ function serializeFromDb(row) {
       cacheHitRate: cacheHitRateOf(input, cacheRead, cacheWrite),
     },
     estimatedSpend: Number(Number(row.estimated_spend || 0).toFixed(6)),
+    costCoverage: costCoverage(row.requests, schemaCostCoverage ? row.cost_priced_requests : 0, schemaCostCoverage ? row.cost_partial_requests : 0),
     latency: percentiles((row.lat || []).map(Number)),
     ttft: percentiles((row.ttft || []).map(Number)),
     statusBreakdown: row.status_breakdown || {},
@@ -1410,10 +1478,20 @@ function serializeFromMem(b) {
       cacheHitRate: cacheHitRateOf(input, cacheRead, cacheWrite),
     },
     estimatedSpend: Number((c.estimatedSpend || 0).toFixed(6)),
+    costCoverage: costCoverage(c.requests, c.costPriced, c.costPartial),
     latency: percentiles(b.lat),
     ttft: percentiles(b.ttft),
     statusBreakdown: b.status,
   };
+}
+
+// Same narrow history projection as legacy metrics, with the two counters
+// only when the schema capability is proven. Never read status_breakdown.
+export function buildDailyReadStatement(dailyScope, coverageEnabled) {
+  const columns = `day, scope, name, requests, requests_2xx, requests_4xx, requests_5xx,
+                   upstream_errors, fallbacks, tokens_input, tokens_output,
+                   tokens_cache_read, tokens_cache_write, tokens_reasoning, estimated_spend${coverageEnabled ? ", cost_priced_requests, cost_partial_requests" : ""}`;
+  return { text: `SELECT ${columns} FROM gw_metrics_daily${dailyScope ? " WHERE scope = $1" : ""} ORDER BY day ASC`, params: dailyScope ? [dailyScope] : [] };
 }
 
 export async function getMetricsSnapshot(knownProviders, knownModels, opts = {}) {
@@ -1501,6 +1579,7 @@ export async function getMetricsSnapshot(knownProviders, knownModels, opts = {})
           upstreamErrors: b.upstreamErrors, fallbacks: b.fallbacks,
           tokens: { input: b.tokensInput, output: b.tokensOutput, cacheRead: b.tokensCacheRead, cacheWrite: b.tokensCacheWrite, reasoning: b.tokensReasoning },
           estimatedSpend: b.estimatedSpend,
+          costCoverage: costCoverage(b.requests, b.costPriced, b.costPartial),
         };
       })
       .filter((r) => !dailyScope || r.scope === dailyScope)
@@ -1508,21 +1587,8 @@ export async function getMetricsSnapshot(knownProviders, knownModels, opts = {})
   } else {
     try {
       await ensureSchema();
-      const rowsDaily = dailyScope
-        ? await sql`
-            SELECT day, scope, name, requests, requests_2xx, requests_4xx, requests_5xx,
-                   upstream_errors, fallbacks, tokens_input, tokens_output,
-                   tokens_cache_read, tokens_cache_write, tokens_reasoning, estimated_spend
-            FROM gw_metrics_daily WHERE scope = ${dailyScope}
-            ORDER BY day ASC
-          `
-        : await sql`
-            SELECT day, scope, name, requests, requests_2xx, requests_4xx, requests_5xx,
-                   upstream_errors, fallbacks, tokens_input, tokens_output,
-                   tokens_cache_read, tokens_cache_write, tokens_reasoning, estimated_spend
-            FROM gw_metrics_daily
-            ORDER BY day ASC
-          `;
+      const { text, params } = buildDailyReadStatement(dailyScope, schemaCostCoverage);
+      const rowsDaily = await sql.query(text, params);
       daily = rowsDaily.map((r) => ({
         day: r.day instanceof Date ? r.day.toISOString().slice(0, 10) : String(r.day),
         scope: r.scope, name: r.name,
@@ -1540,6 +1606,7 @@ export async function getMetricsSnapshot(knownProviders, knownModels, opts = {})
           reasoning: Number(r.tokens_reasoning) || 0,
         },
         estimatedSpend: Number(r.estimated_spend) || 0,
+        costCoverage: costCoverage(r.requests, schemaCostCoverage ? r.cost_priced_requests : 0, schemaCostCoverage ? r.cost_partial_requests : 0),
       }));
     } catch (error) {
       recordDbFailure(error);
