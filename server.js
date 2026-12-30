@@ -43,6 +43,11 @@ import {
 } from "./route-evidence.js";
 
 
+// Explicit local fixture import only. No runtime environment flag can switch production.
+const LOCAL_V2_REGISTRY = process.env.NODE_ENV === "test" && typeof import.meta.url === "string" && import.meta.url.endsWith("?entry-gateway-v2-registry");
+const createRouteRegistry = LOCAL_V2_REGISTRY ? (await import("./v2/route-registry.js")).createRouteRegistry : null;
+const v2Snapshots = new WeakMap();
+
 // Cloudflare Workers detection: on Workers the Node http server is provided
 // by cloudflare:node's httpServerHandler (see worker.js), process.env is
 // populated from Worker secrets/vars, and long-lived process features
@@ -457,6 +462,11 @@ const configured = ttlCache(() => [
   ...(parseRouteList("EXTRA_MODEL_ROUTES_JSON_22")),
 ].filter(r => r?.id && r?.upstreamBaseURL).map(r => ({ protocol: "openai-chat", priority: 100, enabled: true, ...r })).map(normalizeRouteFreeId));
 const routes = ttlCache(() => {
+  if (LOCAL_V2_REGISTRY) {
+    const snapshot = createRouteRegistry(configured(), discovered);
+    v2Snapshots.set(snapshot.routes, snapshot);
+    return snapshot.routes;
+  }
   const m = new Map();
   // NOTE: upstreamApiKeyEnv is part of the dedup key -- without it, two
   // routes for the same id+protocol+baseURL+model but *different*
@@ -850,10 +860,17 @@ function isLegacyFreeRoute(route) {
       || (Number.isFinite(route.billingMultiplier) && route.billingMultiplier >= 0));
 }
 const candidates = (model, p) => {
-  const routes = getCandidateIndex().get(`${publicModelId(model)}|${p}`) || [];
+  if (LOCAL_V2_REGISTRY) {
+    const all = routes();
+    const snapshot = v2Snapshots.get(all);
+    if (!snapshot) throw new Error("Missing exact v2 route snapshot");
+    candidateIndexCache = { source: all, index: null, evidence: snapshot.evidence };
+    return snapshot.select(model, p);
+  }
+  const selected = getCandidateIndex().get(`${publicModelId(model)}|${p}`) || [];
   return typeof model === "string" && FREE_ID_SUFFIX_RE.test(model)
-    ? routes.filter(isLegacyFreeRoute)
-    : routes;
+    ? selected.filter(isLegacyFreeRoute)
+    : selected;
 };
 
 // SSRF GUARD: every proxied request and every discovery poll fetches a URL
