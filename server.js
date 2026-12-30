@@ -46,6 +46,7 @@ import {
 // Explicit local fixture import only. No runtime environment flag can switch production.
 const LOCAL_V2_REGISTRY = process.env.NODE_ENV === "test" && typeof import.meta.url === "string" && import.meta.url.endsWith("?entry-gateway-v2-registry");
 const createRouteRegistry = LOCAL_V2_REGISTRY ? (await import("./v2/route-registry.js")).createRouteRegistry : null;
+const forwardNativeResponse = LOCAL_V2_REGISTRY ? (await import("./v2/native-response.js")).forwardNativeResponse : null;
 const v2Snapshots = new WeakMap();
 
 // Cloudflare Workers detection: on Workers the Node http server is provided
@@ -1721,153 +1722,175 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     // re-emitted under the gateway's own name above, so it can never arrive at
     // the client under a header that looks like it might be ours.
 
-    const contentType = (response.headers.get("content-type") || "").toLowerCase();
-
-    const expectsSse = p === "gemini-generate" ? action === "streamGenerateContent" : outgoingBody.stream === true;
-    if (response.ok && expectsSse && !contentType.includes("text/event-stream")) {
-      // HTTP200 JSON/HTML in response to an SSE request is not a successful
-      // token stream. Cancel without handing an invalid response to the SDK.
-      await response.body?.cancel().catch(() => {});
-      const error = new Error("upstream_stream_unexpected_content_type");
-      error.streamOutcome = error.message;
-      throw error;
-    }
-    if (response.ok && expectsSse && !response.body) {
-      const error = new Error("upstream_stream_no_body");
-      error.streamOutcome = error.message;
-      throw error;
-    }
-    if (!response.body || !contentType.includes("text/event-stream")) {
-      const text = await response.text();
-      if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
-      let parsed, parseFailure = false;
-      try { parsed = JSON.parse(text); } catch { parseFailure = true; }
-      // Preserve genuine reported usage even when the provider returned an
-      // error payload under HTTP 2xx. Do not invent usage for truncated JSON.
-      if (!parseFailure) { try { usage = usageOf(parsed); } catch {} }
-      if (p === "openai-responses" && ["queued", "in_progress"].includes(parsed?.status)) costMayHaveAdditionalEffects = true;
-      if (response.ok) {
-        const failure = !text.trim() ? "upstream_nonstream_empty_body" : parseFailure ? "upstream_nonstream_invalid_json" : nonstreamFailure(p, parsed, outgoingBody);
-        if (failure) {
-          // The body has already been fully consumed (or is absent), and no
-          // bytes have escaped to the caller. Ordinary fallback and the
-          // existing catch can record this as one upstream/breaker failure.
-          const error = new Error(failure);
-          error.streamOutcome = failure;
-          throw error;
-        }
-      }
-      if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
-      res.send(text);
-    } else {
-      streamLease = beginActiveLease("streams", `${leaseId}:s`);
-      defer(streamLease.then(() => scheduleWindowFlush()));
-      const expectedCandidates = p === "gemini-generate" ? outgoingBody.generationConfig?.candidateCount : outgoingBody.n;
-      streamOutcome = createStreamOutcome(p, Date.now, expectedCandidates, value => {
-        // Use the same complete event for metering and outcome classification;
-        // individual data lines are not necessarily standalone JSON.
-        try { usage = mergeUsage(usage, usageOf(value)); } catch {}
+    if (forwardNativeResponse) {
+      await forwardNativeResponse({
+        response, protocol: p, action, outgoingBody, sink: res, abort: upstreamAbort,
+        onNonstreamValue(parsed) {
+          try { usage = usageOf(parsed); } catch {}
+          if (p === "openai-responses" && ["queued", "in_progress"].includes(parsed?.status)) costMayHaveAdditionalEffects = true;
+        },
+        onStreamValue(value) { try { usage = mergeUsage(usage, usageOf(value)); } catch {} },
+        onStreamStart() {
+          streamLease = beginActiveLease("streams", `${leaseId}:s`);
+          defer(streamLease.then(() => scheduleWindowFlush()));
+        },
+        onOutcome(outcome) { streamOutcome = outcome; },
+        onProgress(progress) {
+          firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
+          ttft = progress.firstProgressAt === null ? null : progress.firstProgressAt - started;
+          firstVisibleMs = progress.firstVisibleAt === null ? null : progress.firstVisibleAt - started;
+        },
       });
-      const reader = response.body.getReader();
-      // Persistent decoder + carry-over buffer: an SSE "data: {...}" frame
-      // (especially the final one carrying usage) can land split across two
-      // separate reader.read() chunks at the TCP level. Decoding each chunk
-      // in isolation and splitting on \n without keeping the trailing
-      // partial line meant that split frame silently failed JSON.parse and
-      // got swallowed by the catch -- usage (and any other data in that
-      // frame) was just lost. Buffering the leftover across iterations and
-      // using {stream:true} on the decoder for multi-byte-safe decoding
-      // fixes this.
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (true) {
-        if (upstreamAbort.isAborted()) {
-          // Client is gone: cancel the reader so the upstream connection is
-          // released immediately instead of draining the rest of the stream.
-          try { await reader.cancel(upstreamAbort.signal.reason); } catch {}
-          // A stopped stream is not a successful response. Let the shared
-          // catch classify the first cause rather than reset a breaker or
-          // count an incomplete attempt as a clean completion.
-          throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
-        }
-        const { done, value } = await reader.read();
-        if (done) break;
-        streamOutcome.observeBytes();
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? ""; // keep the last (possibly incomplete) line for next round
-        if (buffer.length > MAX_SSE_EVENT_CHARS) {
-          const error = new Error("upstream_stream_frame_too_large");
-          error.streamOutcome = error.message;
-          try { await reader.cancel(error); } catch {}
-          throw error;
-        }
-        for (const line of lines) {
-          try { streamOutcome.observeLine(line); } catch (error) {
-            try { await reader.cancel(error); } catch {}
+    } else {
+      const contentType = (response.headers.get("content-type") || "").toLowerCase();
+
+      const expectsSse = p === "gemini-generate" ? action === "streamGenerateContent" : outgoingBody.stream === true;
+      if (response.ok && expectsSse && !contentType.includes("text/event-stream")) {
+        // HTTP200 JSON/HTML in response to an SSE request is not a successful
+        // token stream. Cancel without handing an invalid response to the SDK.
+        await response.body?.cancel().catch(() => {});
+        const error = new Error("upstream_stream_unexpected_content_type");
+        error.streamOutcome = error.message;
+        throw error;
+      }
+      if (response.ok && expectsSse && !response.body) {
+        const error = new Error("upstream_stream_no_body");
+        error.streamOutcome = error.message;
+        throw error;
+      }
+      if (!response.body || !contentType.includes("text/event-stream")) {
+        const text = await response.text();
+        if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+        let parsed, parseFailure = false;
+        try { parsed = JSON.parse(text); } catch { parseFailure = true; }
+        // Preserve genuine reported usage even when the provider returned an
+        // error payload under HTTP 2xx. Do not invent usage for truncated JSON.
+        if (!parseFailure) { try { usage = usageOf(parsed); } catch {} }
+        if (p === "openai-responses" && ["queued", "in_progress"].includes(parsed?.status)) costMayHaveAdditionalEffects = true;
+        if (response.ok) {
+          const failure = !text.trim() ? "upstream_nonstream_empty_body" : parseFailure ? "upstream_nonstream_invalid_json" : nonstreamFailure(p, parsed, outgoingBody);
+          if (failure) {
+            // The body has already been fully consumed (or is absent), and no
+            // bytes have escaped to the caller. Ordinary fallback and the
+            // existing catch can record this as one upstream/breaker failure.
+            const error = new Error(failure);
+            error.streamOutcome = failure;
             throw error;
           }
         }
+        if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+        res.send(text);
+      } else {
+        streamLease = beginActiveLease("streams", `${leaseId}:s`);
+        defer(streamLease.then(() => scheduleWindowFlush()));
+        const expectedCandidates = p === "gemini-generate" ? outgoingBody.generationConfig?.candidateCount : outgoingBody.n;
+        streamOutcome = createStreamOutcome(p, Date.now, expectedCandidates, value => {
+          // Use the same complete event for metering and outcome classification;
+          // individual data lines are not necessarily standalone JSON.
+          try { usage = mergeUsage(usage, usageOf(value)); } catch {}
+        });
+        const reader = response.body.getReader();
+        // Persistent decoder + carry-over buffer: an SSE "data: {...}" frame
+        // (especially the final one carrying usage) can land split across two
+        // separate reader.read() chunks at the TCP level. Decoding each chunk
+        // in isolation and splitting on \n without keeping the trailing
+        // partial line meant that split frame silently failed JSON.parse and
+        // got swallowed by the catch -- usage (and any other data in that
+        // frame) was just lost. Buffering the leftover across iterations and
+        // using {stream:true} on the decoder for multi-byte-safe decoding
+        // fixes this.
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          if (upstreamAbort.isAborted()) {
+            // Client is gone: cancel the reader so the upstream connection is
+            // released immediately instead of draining the rest of the stream.
+            try { await reader.cancel(upstreamAbort.signal.reason); } catch {}
+            // A stopped stream is not a successful response. Let the shared
+            // catch classify the first cause rather than reset a breaker or
+            // count an incomplete attempt as a clean completion.
+            throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          streamOutcome.observeBytes();
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? ""; // keep the last (possibly incomplete) line for next round
+          if (buffer.length > MAX_SSE_EVENT_CHARS) {
+            const error = new Error("upstream_stream_frame_too_large");
+            error.streamOutcome = error.message;
+            try { await reader.cancel(error); } catch {}
+            throw error;
+          }
+          for (const line of lines) {
+            try { streamOutcome.observeLine(line); } catch (error) {
+              try { await reader.cancel(error); } catch {}
+              throw error;
+            }
+          }
+          const progress = streamOutcome.snapshot();
+          firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
+          ttft = progress.firstProgressAt === null ? null : progress.firstProgressAt - started;
+          firstVisibleMs = progress.firstVisibleAt === null ? null : progress.firstVisibleAt - started;
+          // Do not deliver a false success marker for a role/usage-only
+          // response or an unfinished choice in a multi-choice response. If no bytes escaped, the ordinary fallback loop can
+          // safely try another candidate; otherwise the transport fails closed.
+          // OpenAI-compatible APIs can send a final usage-only event AFTER
+          // finish_reason=stop but BEFORE [DONE]. Read it before classifying
+          // failure, so the user's actual provider-reported spend is retained.
+          const terminalFailure = response.ok && progress.doneMarker ? streamOutcome.failure() : null;
+          if (terminalFailure) {
+            const error = new Error(terminalFailure);
+            error.streamOutcome = error.message;
+            try { await reader.cancel(error); } catch {}
+            throw error;
+          }
+          // Parsing a large ready chunk can itself consume the remaining budget.
+          // Do not commit the chunk after expiration while timers are waiting.
+          if (upstreamAbort.isAborted()) {
+            try { await reader.cancel(upstreamAbort.signal.reason); } catch {}
+            throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+          }
+          // In-band errors are forwarded unchanged but marked failed at EOF.
+
+          // Backpressure: if the client socket is saturated, wait for drain
+          // instead of buffering the whole stream in memory. Without this a
+          // slow client + fast provider turns into unbounded heap growth on
+          // long generations. isAborted above still cuts the loop promptly;
+          // drain also resolves on close so a gone client cannot hang us.
+          if (!res.write(value)) {
+            try {
+              await waitForResponseDrain(res, upstreamAbort.signal);
+            } catch (error) {
+              try { await reader.cancel(error); } catch {}
+              throw error;
+            }
+          }
+        }
+        if (upstreamAbort.isAborted()) {
+          throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+        }
+        // Preserve reported usage from a trailing event, but don't fabricate
+        // a blank delimiter from an empty buffer: a partial terminal event at
+        // EOF was never dispatched to the client's SSE parser.
+        buffer += decoder.decode();
+        if (buffer.length) streamOutcome.observeLine(buffer);
+        streamOutcome.finish();
         const progress = streamOutcome.snapshot();
         firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
         ttft = progress.firstProgressAt === null ? null : progress.firstProgressAt - started;
         firstVisibleMs = progress.firstVisibleAt === null ? null : progress.firstVisibleAt - started;
-        // Do not deliver a false success marker for a role/usage-only
-        // response or an unfinished choice in a multi-choice response. If no bytes escaped, the ordinary fallback loop can
-        // safely try another candidate; otherwise the transport fails closed.
-        // OpenAI-compatible APIs can send a final usage-only event AFTER
-        // finish_reason=stop but BEFORE [DONE]. Read it before classifying
-        // failure, so the user's actual provider-reported spend is retained.
-        const terminalFailure = response.ok && progress.doneMarker ? streamOutcome.failure() : null;
-        if (terminalFailure) {
-          const error = new Error(terminalFailure);
-          error.streamOutcome = error.message;
-          try { await reader.cancel(error); } catch {}
+        const failure = response.ok ? streamOutcome.failure() : null;
+        if (failure) {
+          const error = new Error(failure);
+          error.streamOutcome = failure;
           throw error;
         }
-        // Parsing a large ready chunk can itself consume the remaining budget.
-        // Do not commit the chunk after expiration while timers are waiting.
-        if (upstreamAbort.isAborted()) {
-          try { await reader.cancel(upstreamAbort.signal.reason); } catch {}
-          throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
-        }
-        // In-band errors are forwarded unchanged but marked failed at EOF.
+        if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
+        res.end();
+      }
 
-        // Backpressure: if the client socket is saturated, wait for drain
-        // instead of buffering the whole stream in memory. Without this a
-        // slow client + fast provider turns into unbounded heap growth on
-        // long generations. isAborted above still cuts the loop promptly;
-        // drain also resolves on close so a gone client cannot hang us.
-        if (!res.write(value)) {
-          try {
-            await waitForResponseDrain(res, upstreamAbort.signal);
-          } catch (error) {
-            try { await reader.cancel(error); } catch {}
-            throw error;
-          }
-        }
-      }
-      if (upstreamAbort.isAborted()) {
-        throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
-      }
-      // Preserve reported usage from a trailing event, but don't fabricate
-      // a blank delimiter from an empty buffer: a partial terminal event at
-      // EOF was never dispatched to the client's SSE parser.
-      buffer += decoder.decode();
-      if (buffer.length) streamOutcome.observeLine(buffer);
-      streamOutcome.finish();
-      const progress = streamOutcome.snapshot();
-      firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
-      ttft = progress.firstProgressAt === null ? null : progress.firstProgressAt - started;
-      firstVisibleMs = progress.firstVisibleAt === null ? null : progress.firstVisibleAt - started;
-      const failure = response.ok ? streamOutcome.failure() : null;
-      if (failure) {
-        const error = new Error(failure);
-        error.streamOutcome = failure;
-        throw error;
-      }
-      if (upstreamAbort.isAborted()) throw upstreamAbort.signal.reason ?? new Error("Upstream request aborted");
-      res.end();
     }
 
     const latencyMs = Date.now() - started;

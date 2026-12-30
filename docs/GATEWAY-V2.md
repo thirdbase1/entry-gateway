@@ -20,9 +20,11 @@ The local entry rejects non-loopback routes, redirects and paid media/decision l
 
 [Staged v2 accounting contract](v2-accounting.md) covers exact receipts and atomic per-scope reservations. No generic language route is enrolled.
 
+The local v2 response-forwarding module preserves native wire bytes, tracks partial usage and terminal SSE state, and bounds buffered JSON output to 32 MiB per response (not a total process-memory bound). Provider authentication, dispatch, billing and fallback still use the existing gateway boundary.
+
 ## Next gates
 
-- Extract the shared native transport without changing the authenticated boundary or provider request semantics.
+- Validate the modular native response transport, then extract provider request construction without changing authentication or provider semantics.
 - Enforce immutable admission quotes, durable bounded reservations and authenticated receipts for providers with verifiable contracts. Unmeasurable spend stays unresolved rather than being represented as zero.
 - Test provider adapters and Worker/Node versions under equal workloads. Require measured regressions to be resolved before a controlled canary and retain a rollback path.
 
