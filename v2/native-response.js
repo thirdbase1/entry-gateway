@@ -14,22 +14,26 @@ function checkAbort(abort) {
 // The real fetch reader receives the upstream signal; also observe the
 // signal explicitly so a stalled reader/pull cannot keep this local
 // forwarding operation alive after the request has been aborted.
-function readWithAbort(reader, abort) {
+function readWithAbort(reader, abort, cleanupTracker) {
   checkAbort(abort);
   return new Promise((resolve, reject) => {
     const cleanup = () => abort.signal.removeEventListener("abort", onAbort);
     const onAbort = () => { cleanup(); reject(abort.signal.reason ?? new Error("Upstream request aborted")); };
     abort.signal.addEventListener("abort", onAbort, { once: true });
     if (abort.signal.aborted) { onAbort(); return; }
-    reader.read().then(value => {cleanup();resolve(value);}, error => {cleanup();reject(error);});
+    const reading=reader.read();
+    cleanupTracker?.track(reading);
+    reading.then(value => {cleanup();resolve(value);}, error => {cleanup();reject(error);});
   });
 }
-function cancelReader(reader, error) {
+function cancelReader(reader, error, cleanupTracker) {
   // Initiate cancellation but do not wait indefinitely for a broken source's
   // cancellation acknowledgment. This is not proof of provider non-execution.
-  void reader.cancel(error).catch(() => {});
+  const cancelling=reader.cancel(error);
+  cleanupTracker?.track(cancelling);
+  void cancelling.catch(() => {});
 }
-async function readBoundedText(response, abort, maxBytes) {
+async function readBoundedText(response, abort, maxBytes, cleanupTracker) {
   if (!response.body) return "";
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -38,7 +42,7 @@ async function readBoundedText(response, abort, maxBytes) {
   try {
     for (;;) {
       checkAbort(abort);
-      const { done, value } = await readWithAbort(reader, abort);
+      const { done, value } = await readWithAbort(reader, abort, cleanupTracker);
       if (done) break;
       bytes += value.byteLength;
       if (bytes > maxBytes) throw failure("upstream_nonstream_body_too_large");
@@ -47,7 +51,7 @@ async function readBoundedText(response, abort, maxBytes) {
     checkAbort(abort);
     return text + decoder.decode();
   } catch (error) {
-    cancelReader(reader, error);
+    cancelReader(reader, error, cleanupTracker);
     throw error;
   } finally {
     reader.releaseLock();
@@ -61,17 +65,18 @@ async function readBoundedText(response, abort, maxBytes) {
 export async function forwardNativeResponse({
   response, protocol, action, outgoingBody, sink, abort,
   onNonstreamValue, onStreamValue, onStreamStart, onOutcome, onProgress,
-  now = Date.now, maxNonstreamBytes = MAX_NATIVE_JSON_RESPONSE_BYTES,
+  now = Date.now, maxNonstreamBytes = MAX_NATIVE_JSON_RESPONSE_BYTES, maxSseEventChars = MAX_SSE_EVENT_CHARS, maxStreamBytes = Infinity, cleanup: cleanupTracker,
 }) {
   const contentType = (response.headers.get("content-type") || "").toLowerCase();
   const expectsSse = protocol === "gemini-generate" ? action === "streamGenerateContent" : outgoingBody.stream === true;
   if (response.ok && expectsSse && !contentType.includes("text/event-stream")) {
-    void response.body?.cancel().catch(() => {});
+    const cancelling=response.body?.cancel();
+    if(cancelling){cleanupTracker?.track(cancelling);void cancelling.catch(() => {});}
     throw failure("upstream_stream_unexpected_content_type");
   }
   if (response.ok && expectsSse && !response.body) throw failure("upstream_stream_no_body");
   if (!response.body || !contentType.includes("text/event-stream")) {
-    const text = await readBoundedText(response, abort, maxNonstreamBytes);
+    const text = await readBoundedText(response, abort, maxNonstreamBytes, cleanupTracker);
     let parsed, parseFailure = false;
     try { parsed = JSON.parse(text); } catch { parseFailure = true; }
     if (!parseFailure) onNonstreamValue(parsed);
@@ -90,17 +95,19 @@ export async function forwardNativeResponse({
   onOutcome(outcome);
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
+  let buffer = "", streamBytes=0;
   try {
     for (;;) {
       checkAbort(abort);
-      const { done, value } = await readWithAbort(reader, abort);
+      const { done, value } = await readWithAbort(reader, abort, cleanupTracker);
       if (done) break;
+      streamBytes += value.byteLength;
+      if(streamBytes>maxStreamBytes)throw failure("upstream_stream_body_too_large");
       outcome.observeBytes();
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
-      if (buffer.length > MAX_SSE_EVENT_CHARS) throw failure("upstream_stream_frame_too_large");
+      if (buffer.length > maxSseEventChars) throw failure("upstream_stream_frame_too_large");
       for (const line of lines) outcome.observeLine(line);
       const progress = outcome.snapshot();
       onProgress(progress);
@@ -121,7 +128,7 @@ export async function forwardNativeResponse({
   } catch (error) {
     // The callback already recorded completed events; cancel remaining input
     // without inventing terminal success or retrying the provider.
-    cancelReader(reader, error);
+    cancelReader(reader, error, cleanupTracker);
     throw error;
   } finally {
     reader.releaseLock();

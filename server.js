@@ -55,6 +55,11 @@ const v2Snapshots = new WeakMap();
 // populated from Worker secrets/vars, and long-lived process features
 // (undici Agent pool, app.listen, setInterval) do not apply.
 const IS_WORKERS = process.env.RUNTIME === "cloudflare" || (typeof navigator !== "undefined" && /Cloudflare-Workers/i.test(navigator.userAgent || ""));
+const LOCAL_V2_INGRESS = LOCAL_V2_REGISTRY && !IS_WORKERS && process.env.GATEWAY_V2_LOCAL_INGRESS_OWNERSHIP === "1";
+const localIngressModule = LOCAL_V2_INGRESS ? await import("./v2/local-ingress-adapter.js") : null;
+let localIngress = null;
+export const localIngressSnapshot = () => localIngress?.snapshot() ?? null;
+
 
 // ─── Upstream connection pooling (load) ──────────────────────────────────────
 // Node's global fetch defaults to a small per-origin pool (~10 connections).
@@ -166,6 +171,16 @@ function workersBodyParser() {
     });
   };
 }
+if (localIngressModule) {
+  localIngress = localIngressModule.createLocalIngress({
+    maxLeases: Number(process.env.GATEWAY_V2_LOCAL_INGRESS_MAX_LEASES ?? 64),
+    readMs: Number(process.env.GATEWAY_V2_LOCAL_INGRESS_READ_MS ?? 2000),
+    guards: () => [auth, concurrencyGuard, spendLimitGuard, bodySizeGuard],
+    handle: (req, res) => handle(req, res),
+    headers: applyCorsHeaders,
+  });
+  app.post(["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1beta/models/:modelAction"], localIngress.middleware);
+}
 if (IS_WORKERS) {
   app.use(workersBodyParser());
 } else {
@@ -197,7 +212,7 @@ const ALLOWED_ORIGINS = new Set([
 function originAllowed(origin) {
   return ALLOWED_ORIGINS.has(origin);
 }
-app.use((req, res, next) => {
+function applyCorsHeaders(req, res) {
   // Baseline security response headers on every response.
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
@@ -210,6 +225,9 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
     res.setHeader("Access-Control-Max-Age", "600");
   }
+}
+app.use((req, res, next) => {
+  applyCorsHeaders(req, res);
   if (req.method === "OPTIONS") return res.status(204).end();
   next();
 });
@@ -1734,6 +1752,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
     if (forwardNativeResponse) {
       await forwardNativeResponse({
         response, protocol: p, action, outgoingBody, sink: res, abort: upstreamAbort,
+        ...(res.locals.v2IngressCleanup ? { cleanup: res.locals.v2IngressCleanup, maxNonstreamBytes: localIngressModule.OUTPUT_CAP, maxSseEventChars: localIngressModule.OUTPUT_CAP, maxStreamBytes: localIngressModule.OUTPUT_CAP } : {}),
         onNonstreamValue(parsed) {
           try { usage = usageOf(parsed); } catch {}
           if (p === "openai-responses" && ["queued", "in_progress"].includes(parsed?.status)) costMayHaveAdditionalEffects = true;
@@ -2093,6 +2112,16 @@ async function handle(req, res) {
       await proxy(req, res, r, p, model, action, id, i > 0, cbProvider, skipProxyCheck, i, routeEvidenceRegistry?.get(r));
       return;
     } catch (e) {
+      if (res.locals.v2IngressCleanup?.pending()) {
+        // A previous reader's cleanup may still own its local envelope.
+        // No concurrent fallback attempt is permitted in the staged path.
+        await Promise.race([res.locals.v2IngressCleanup.wait(), new Promise(resolve => setTimeout(resolve, 25))]);
+        if (res.locals.v2IngressCleanup.pending()) {
+          otherFailures += 1;
+          failures.push("Local fixture previous attempt cleanup pending.");
+          break;
+        }
+      }
       if (e.clientDisconnected || req.aborted || (res.destroyed && !res.writableEnded)) {
         // No caller remains to receive a fallback. Do not contact another
         // provider, even when no headers were sent by this attempt.
