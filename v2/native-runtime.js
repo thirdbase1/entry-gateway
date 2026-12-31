@@ -72,7 +72,7 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
   const boundedQuery=(text,args)=>bounded(()=>query(text,args));
   const durable=createAccountingStore(boundedQuery),fence=createDurableLogicalOperationFence(boundedQuery);
   const policy=createProviderHealthPolicy(),health=new Map();
-  const admission=createServerAdmissionAuthority({enrollments,verifyInferenceBearer,runAuthorized:async context=>{
+  const admission=createServerAdmissionAuthority({enrollments,verifyInferenceBearer:token=>bounded(()=>verifyInferenceBearer(token)),runAuthorized:async context=>{
     const {scope,operationId,protocol,request,deadline,signal,sink,nativeContext}=context;
     if(!nativeContext||!signal||signal.aborted||now()>=deadline)return unavailable;
     if(Buffer.byteLength(JSON.stringify(request))>256*1024)return {status:"invalid_request"};
@@ -132,7 +132,7 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
       } else if(status===x.attempt)attemptRoutes.set(x.attempt,r);
       // Definite caller-budget/duplicate refusal occurred before reservation
       // but cannot authorize another route. Uncertain acknowledgments retain lease.
-      else if(["budget","duplicate","conflict","unenrolled","provider_unenrolled","invalid"].includes(status)){
+      else if(["budget","duplicate","conflict","unenrolled","provider_unenrolled","provider_capacity","invalid"].includes(status)){
         health.set(r.id.healthKey,settleProviderHealthAttempt(health.get(r.id.healthKey),r.lease,{kind:"cancelled",attemptReleased:true},now(),policy));r.lease=null;
       }
       return status;

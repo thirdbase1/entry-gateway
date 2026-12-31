@@ -136,7 +136,15 @@ app.use((req, res, next) => {
 const WORKERS_BODY_LIMIT = 25 * 1024 * 1024;
 const IMAGE_BODY_LIMIT = 32 * 1024;
 const V2_NATIVE_BODY_LIMIT = 256 * 1024;
-const v2NativePath = req => process.env.GATEWAY_V2_RUNTIME_ENABLED === "1" && req.method === "POST" && /^(?:\/v1\/(?:chat\/completions|responses|messages)|\/v1beta\/models\/[^/]+)\/?$/i.test(String(req.path || ""));
+let workerV2Bootstrap = null;
+const v2RuntimeEnabled = () => process.env.GATEWAY_V2_RUNTIME_ENABLED === "1" || workerV2Bootstrap?.enabled() === true;
+// The Worker installs only a trusted hook, never performs startup outside
+// the authenticated native route. Node's explicit installation is unchanged.
+export function installCloudflareV2Bootstrap(bootstrap) {
+  if(!IS_WORKERS||workerV2Bootstrap||typeof bootstrap?.enabled!=="function"||typeof bootstrap?.ensure!=="function")throw Error("invalid_worker_v2_bootstrap");
+  workerV2Bootstrap=bootstrap;
+}
+const v2NativePath = req => v2RuntimeEnabled() && req.method === "POST" && /^(?:\/v1\/(?:chat\/completions|responses|messages)|\/v1beta\/models\/[^/]+)\/?$/i.test(String(req.path || ""));
 const isImagePath = req => ["/v1/images/generations", "/v1/images/operation-status"].includes(String(req.path || "").replace(/\/+$/, "").toLowerCase());
 const isDecisionPath = req => ["/v1/systemone", "/v1/decision-models"].includes(String(req.path || "").replace(/\/+$/, "").toLowerCase());
 function workersBodyParser() {
@@ -2669,7 +2677,7 @@ app.post("/v1/systemone", auth, concurrencyGuard, spendLimitGuard, createDecisio
 // The default Worker entry/config remains unchanged and v1 is untouched.
 let stagedNativeHandler = null, stagedNativeInstalling=false;
 export async function installGatewayV2NativeRuntime(config) {
-  if (process.env.GATEWAY_V2_RUNTIME_ENABLED !== "1") return false;
+  if (!v2RuntimeEnabled()) return false;
   if (stagedNativeHandler||stagedNativeInstalling) throw Error("v2_runtime_already_installed");
   if(!upstreamHostAllowlist().size)throw Error("v2_runtime_requires_upstream_allowlist");
   stagedNativeInstalling=true;
@@ -2690,9 +2698,19 @@ export async function installGatewayV2NativeRuntime(config) {
   return true;
   } finally {stagedNativeInstalling=false;}
 }
-const routeNative=(req,res,next)=>{
-  if(process.env.GATEWAY_V2_RUNTIME_ENABLED!=="1")return handle(req,res,next);
-  if(!stagedNativeHandler)return res.status(503).json({error:{type:"ServiceUnavailableError",message:"No verified native route is available."}});
+const routeNative=async(req,res,next)=>{
+  if(!v2RuntimeEnabled())return handle(req,res,next);
+  const refused=()=>res.status(503).json({error:{type:"ServiceUnavailableError",message:"No verified native route is available."}});
+  // Runs only after the existing auth, concurrency, spend and body guards.
+  // Never initialize trusted authorities or read dedicated bindings for an
+  // unauthenticated request. Check the hook's state even if a late/uncertain
+  // installer created a handler; ambiguous installation cannot reopen it.
+  if(workerV2Bootstrap){
+    try{if(req.aborted||res.destroyed)return;if(await workerV2Bootstrap.ensure({waitUntil:cloudflareWaitUntil})!=="installed")return res.destroyed?undefined:refused();}
+    catch{return res.destroyed?undefined:refused();}
+  }
+  if(req.aborted||res.destroyed)return;
+  if(!stagedNativeHandler)return refused();
   return stagedNativeHandler(req,res,next);
 };
 app.post("/v1/chat/completions", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, routeNative);

@@ -35,11 +35,11 @@ test(`feature-disabled native HTTP route and actual staged transport/accounting 
  const connection={host:"127.0.0.1",port,username:"fixture",password:"",ssl:false,connect_timeout:5};
  const admin=postgres({...connection,database:"postgres",max:1});
  const database="gw_v2_native_http_fixture_"+randomUUID().replaceAll("-","");
- let sql,ddl,server,upstream,neonFixture;
+ let sql,ddl,server,secondServer,upstream,neonFixture,blockArrival,blockRelease;
  const saved={...process.env};
  try{
   await admin`CREATE DATABASE ${admin(database)}`;sql=postgres({...connection,database,max:16});ddl=postgres({...connection,database,max:1});
-  for(const file of ["0006-v2-accounting.sql","0007-v2-dispatch-fence.sql","0008-v2-provider-account-cap.sql","0009-v2-provider-request-binding.sql","0010-v2-provider-availability.sql","0011-v2-logical-operation-fence.sql","0012-v2-route-publication.sql"])await ddl.unsafe(await readFile(new URL("../migrations/"+file,import.meta.url),"utf8"));
+  for(const file of ["0006-v2-accounting.sql","0007-v2-dispatch-fence.sql","0008-v2-provider-account-cap.sql","0009-v2-provider-request-binding.sql","0010-v2-provider-availability.sql","0011-v2-logical-operation-fence.sql","0012-v2-route-publication.sql","0013-v2-provider-concurrency.sql"])await ddl.unsafe(await readFile(new URL("../migrations/"+file,import.meta.url),"utf8"));
   const authority=hash("fixture-native-http-authority"),commitmentKeyId=hash("fixture-key-generation"),privateCommitmentKey=Buffer.alloc(32,92);
   neonFixture=viaNeon?await createNativeHttpNeonFixture(sql):null;
   const query=neonFixture?.query??((text,params)=>sql.unsafe(text,params));
@@ -72,6 +72,7 @@ test(`feature-disabled native HTTP route and actual staged transport/accounting 
     calls.push({model:payload.model,auth:req.headers.authorization,behavior});
     assert.equal(payload.model,"fixture-native-2");
     assert.equal(req.headers.authorization,"Bearer synthetic-provider-credential-2");
+    if(behavior==="blocked"){blockArrival();await new Promise(resolve=>{blockRelease=resolve;});}
     if(behavior==="redirect"){res.writeHead(302,{Location:"https://never-follow.invalid/"});res.end();return;}
     if(behavior==="failed"){res.writeHead(429,{"Content-Type":"application/json"});res.end(JSON.stringify({error:"DO_NOT_EXPOSE_PRIVATE_PROVIDER_DETAIL"}));return;}
     res.setHeader("x-private-test-header","DO_NOT_EXPOSE_PROVIDER_HEADER");
@@ -103,14 +104,15 @@ test(`feature-disabled native HTTP route and actual staged transport/accounting 
     },
     verifyReceipt:async receipt=>hang==="verify"?never():verified.has(receipt)?receipt:null
   }]));
-  assert.equal(await mod.installGatewayV2NativeRuntime({query,publicationAuthority,
+  const runtimeConfig={query,publicationAuthority,
     loadPublishedInput:async()=>{if(hang==="load")return never();const f=fixture();if(drift)f.bindings.get("fixture-binding-2").nativeRoutes.values().next().value.upstreamModel="drifted";return f;},
     enrollments:[{credentialHash:hash(keys[0]),scope:scopes[0]}],resolveContract:id=>hang==="contract"?never():contracts.get(id.route),
     resolveCredential:async ({identity,credentialRef})=>{assert.equal(identity.providerAccount,accounts[2]);assert.equal(credentialRef,"FIXTURE_PRIVATE_REF_2");return hang==="credential"?never():"synthetic-provider-credential-2";},
     requestBounds:()=>hang==="bounds"?never():({inputTokenUpperBound:20,maxOutputTokens:10}),
     maxCallbackMs:500,maxProviderHeaderMs:500,
     fetchImpl:(url,options)=>{assert.equal(new URL(url).hostname,"fixture-2.invalid");assert.equal(options.redirect,"manual");return hang==="fetch"?never():fetch(upstreamOrigin+new URL(url).pathname,options);}
-  }),true);
+  };
+  assert.equal(await mod.installGatewayV2NativeRuntime(runtimeConfig),true);
   assert.equal((await request("fixture-unenrolled-key",body,{key:keys[1]})).status,401);
   assert.equal((await request(null)).status,400);
   assert.equal((await request("fixture-no-fallback",body,{fallback:false})).status,503);assert.equal(calls.length,0);
@@ -165,8 +167,74 @@ test(`feature-disabled native HTTP route and actual staged transport/accounting 
   assert.equal((await sql`SELECT count(*)::int AS n FROM gw_v2_operations WHERE state='held' AND dispatch_granted`)[0].n,expectedHeld);
   assert.equal((await sql`SELECT provider_held_spent FROM gw_v2_provider_accounts WHERE account=${accounts[2]}`)[0].provider_held_spent,String(expectedSuccess*3+expectedHeld*10));
   assert.equal((await sql`SELECT count(*)::int AS n FROM gw_v2_operations WHERE provider_account IN (${accounts[0]},${accounts[1]})`)[0].n,0);
+  // A second HTTP server has its own runtime, local health and callback set.
+  // Both share only the disposable PostgreSQL authority and synthetic provider.
+  drift=false;hang="";behavior="json";
+  await sql`INSERT INTO gw_v2_budgets(scope,provider_cap,charge_cap) VALUES(${scopes[1]},0,0)`;
+  const secondMod=await import("../server.js?native-v2-http-second-instance");
+  assert.equal(await secondMod.installGatewayV2NativeRuntime({...runtimeConfig,enrollments:[
+    {credentialHash:hash(keys[0]),scope:scopes[0]},{credentialHash:hash(keys[1]),scope:scopes[1]}
+  ]}),true);
+  secondServer=createServer(secondMod.default);secondServer.listen(0,"127.0.0.1");await once(secondServer,"listening");
+  const secondOrigin="http://127.0.0.1:"+secondServer.address().port;
+  const second=(id,key=keys[0])=>fetch(secondOrigin+"/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+key,"idempotency-key":id,"x-entry-provider-fallback":"1"},body:JSON.stringify(body)});
+  await sql`UPDATE gw_v2_provider_accounts SET unresolved_operation_cap=${expectedHeld+1} WHERE account=${accounts[2]}`;
+  // Existing unresolved work consumes exactly its own cap, regardless of age.
+  // One available slot is occupied by uncompleted work on the first instance.
+  behavior="blocked";
+  const arrived=new Promise(resolve=>{blockArrival=resolve;});
+  const first=request("fixture-distributed-inflight");
+  await arrived;
+  assert.equal(calls.length,expectedCalls+1);
+  const denied=await second("fixture-distributed-capacity");assert.equal(denied.status,503);
+  await denied.text();assert.equal(calls.length,expectedCalls+1);
+  assert.equal((await sql`SELECT count(*)::int AS n FROM gw_v2_operations WHERE provider_account=${accounts[2]} AND state='held'`)[0].n,expectedHeld+1);
+  behavior="json";blockRelease();
+  assert.equal((await first).status,200);
+  // Same refused logical key cannot replay even after capacity frees.
+  assert.equal((await second("fixture-distributed-capacity")).status,409);
+  assert.equal(calls.length,expectedCalls+1);
+  // A new key can use the verified released slot. Customer spend remains
+  // separately enforced; provider capacity never upgrades a customer budget.
+  assert.equal((await second("fixture-distributed-other-customer",keys[1])).status,429);
+  assert.equal(calls.length,expectedCalls+1);
+  const both=await Promise.all([request("fixture-distributed-same-key"),second("fixture-distributed-same-key")]);
+  assert.equal(both.filter(r=>r.status===200).length,1);
+  assert.equal(both.filter(r=>r.status===409).length,1);
+  await Promise.all(both.map(r=>r.text()));assert.equal(calls.length,expectedCalls+2);
+  // A provider failure retains the last slot. A new runtime cannot treat a
+  // restarted process/idle age as no spend or safely replay the request.
+  behavior="failed";assert.equal((await second("fixture-distributed-unknown")).status,503);
+  behavior="json";assert.equal((await request("fixture-distributed-after-unknown")).status,503);
+  assert.equal(calls.length,expectedCalls+3);
+  assert.equal((await sql`SELECT count(*)::int AS n FROM gw_v2_operations WHERE provider_account=${accounts[2]} AND state='held'`)[0].n,expectedHeld+1);
+  assert.equal((await sql`SELECT count(*)::int AS n FROM gw_v2_operations WHERE scope=${scopes[1]}`)[0].n,0);
+  // Zero-price operations from distinct customers still compete for a
+  // single provider-account slot. No dollar balance can enforce this alone.
+  const freeAccount=accounts[0];
+  await sql`UPDATE gw_v2_provider_accounts SET unresolved_operation_cap=1 WHERE account=${freeAccount}`;
+  assert.equal((await sql`SELECT gw_v2_set_provider_availability(${freeAccount},0,'available',clock_timestamp()+interval '10 min') AS result`)[0].result,"updated");
+  const makeFree=(scope,id)=>({scope,op:hash(id),attempt:randomUUID(),quote:hash(id+"quote")});
+  const freeClaim=x=>sql`SELECT gw_v2_claim(${x.scope},${x.op},${x.attempt}::uuid,${x.quote},'fixture-free-authority',${hash("free-route")},${hash("free-revision")},${hash("free-tariff")},${hash("free-request")},'free',0,0,${freeAccount}) AS result`;
+  const freeOps=[makeFree(scopes[0],"free-one"),makeFree(scopes[1],"free-two")];
+  const freeResults=await Promise.all(freeOps.map(freeClaim));
+  const freeWinner=freeOps.find(x=>freeResults.some(r=>r[0].result===x.attempt));
+  assert.ok(freeWinner);assert.equal(freeResults.filter(r=>r[0].result==="provider_capacity").length,1);
+  await sql`UPDATE gw_v2_operations SET created_at=now()-interval '30 days' WHERE provider_account=${freeAccount}`;
+  const aged=makeFree(scopes[1],"free-aged");
+  assert.equal((await freeClaim(aged))[0].result,"provider_capacity");
+  const w=freeWinner;
+  assert.equal((await sql`SELECT gw_v2_grant_dispatch(${w.scope},${w.op},${w.attempt}::uuid,${w.quote}) AS result`)[0].result,w.attempt);
+  assert.equal((await sql`SELECT gw_v2_settle(${w.scope},${w.op},${w.attempt}::uuid,${w.quote},${hash("unproven-refusal")},0,0,'refused_before_dispatch') AS result`)[0].result,"unresolved");
+  assert.equal((await freeClaim(aged))[0].result,"provider_capacity");
+  assert.equal((await sql`SELECT gw_v2_settle(${w.scope},${w.op},${w.attempt}::uuid,${w.quote},${hash("fixture-verified-terminal")},0,0,'succeeded') AS result`)[0].result,"settled");
+  assert.equal((await freeClaim(aged))[0].result,aged.attempt);
+  // Account cost remains exactly zero, independent of concurrency occupancy.
+  assert.equal((await sql`SELECT provider_held_spent FROM gw_v2_provider_accounts WHERE account=${freeAccount}`)[0].provider_held_spent,"0");
   if(viaNeon)assert.ok(neonFixture.calls()>10,"runtime must exercise the actual Neon wire");
  }finally{
+  blockRelease?.();
+  if(secondServer){secondServer.closeAllConnections();await new Promise(resolve=>secondServer.close(resolve));}
   if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
   if(upstream){upstream.closeAllConnections();await new Promise(resolve=>upstream.close(resolve));}
   if(neonFixture)await neonFixture.close();

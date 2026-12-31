@@ -61,7 +61,7 @@ function parameters(statement,args){
   return params;
 }
 const results=new Map([
-  [V2_SQL.claim,new Set(["invalid","provider_unenrolled","unenrolled","conflict","duplicate","provider_budget","provider_availability","budget"])],
+  [V2_SQL.claim,new Set(["invalid","provider_unenrolled","unenrolled","conflict","duplicate","provider_budget","provider_availability","provider_capacity","budget"])],
   [V2_SQL.grant,new Set(["not_reserved"])],
   [V2_SQL.settle,new Set(["invalid","unresolved","conflict","settled"])],
   [V2_SQL.logicalClaim,new Set(["claimed","duplicate","conflict","unenrolled","unresolved","invalid"])],

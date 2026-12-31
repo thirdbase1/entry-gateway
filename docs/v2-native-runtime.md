@@ -29,3 +29,31 @@ Run `GATEWAY_V2_FIXTURE_PORT=<isolated loopback PG port> GATEWAY_V2_FIXTURE_DRIV
 For actual SDK decoding, additionally set GATEWAY_V2_FIXTURE_AI_SDK_DIR to an already authorized local node_modules containing ai and @ai-sdk/openai. No SDK dependency is installed or downloaded by the test. Raw fence tests: node --test v2/sse-settlement-fence.test.js.
 
 Independent local proof: `v2/native-http-neon.postgres.test.js` repeats the same installed Express/SDK fixture with the real bounded Neon HTTP driver, via a test-only strict loopback wire bridge to disposable PostgreSQL. Under eight simultaneous contenders the four-slot executor may explicitly refuse an unconfirmed admission with 503; this is not counted as a durable duplicate, and at most one dispatch is observed. The original direct SQL run still requires seven confirmed duplicates. `v2/native-runtime-workerd.test.js` builds the actual existing Worker via Wrangler dry-run only and tests default legacy routing, enabled-but-uninstalled 503 and invalid auth in actual Workerd, with zero synthetic outbound requests. This proves the dark gate, **not** installed Worker streaming, which still requires separate deployment qualification. All provider HTTP and receipt evidence in the installed-runtime fixture is synthetic; no live contract or enrollment is inferred.
+
+### Optional shared provider concurrency
+
+Migration 0013 adds an operator-configured `unresolved_operation_cap` on each
+canonical provider account. NULL preserves the earlier count-unlimited behavior;
+financial caps and availability still apply. Set and verify explicit positive
+caps before enabling the staged runtime. It counts existing **held** operations
+(including zero-price requests and pre-grant reservations), under the same
+account → customer scope locks used by claim and receipt settlement. It does
+not derive capacity from a provider model alias, request timeout, local breaker
+or process availability. Lowering a cap does not cancel already granted work.
+
+A confirmed capacity denial occurs before inserting an operation or hold. It
+is nevertheless conservative non-retryable in this runtime; callers cannot
+force a new route or replay the admitted logical operation. Only independently
+verified terminal accounting transitions release that operation's capacity.
+Unknown receipts and ambiguous claims retain occupancy, even after restart or
+arbitrary age. Operator reconciliation must use existing exact receipt/fence
+authority, never expire rows just to recover capacity.
+
+This counts unresolved accounting attempts per enrolled account, not actual
+concurrent upstream executions, global process heap, or tenant ingress. Local
+health and callback ownership remain per process/isolate. Provider availability
+CAS remains the durable eligibility authority; circuit state and probe
+observations are advisory only. The native runtime now also bounds the await
+of the trusted inference authentication callback. A full weighted memory gate
+requires ownership of parsing, every abandoned callback and the actual sink
+terminal; this patch does not claim or enable that protection.

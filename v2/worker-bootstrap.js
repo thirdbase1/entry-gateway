@@ -1,0 +1,88 @@
+// Trusted Worker startup composition. No provider-specific authority is
+// enrolled by default. This module reads no credentials or bindings at import.
+import { createV2DatabaseExecutorFromBindings } from "./database-executor.js";
+const token=v=>typeof v==="string"&&v.length===64&&/^[a-f0-9]{64}$/.test(v);
+const unavailable=()=>Error("v2_worker_authority_unavailable");
+function record(value,fields){
+  if(!value||Object.getPrototypeOf(value)!==Object.prototype||Reflect.ownKeys(value).length!==fields.length)throw unavailable();
+  const clean={};
+  for(const field of fields){const d=Object.getOwnPropertyDescriptor(value,field);if(!d||!Object.hasOwn(d,"value"))throw unavailable();clean[field]=d.value;}
+  return clean;
+}
+function captureEnrollments(value){
+  if(!Array.isArray(value)||Object.getPrototypeOf(value)!==Array.prototype)throw unavailable();
+  const length=Object.getOwnPropertyDescriptor(value,"length")?.value;
+  if(!Number.isSafeInteger(length)||length<1||length>1024||Reflect.ownKeys(value).length!==length+1||Object.getOwnPropertySymbols(value).length)throw unavailable();
+  const clean=[],seen=new Set();
+  for(let i=0;i<length;i++){
+    const d=Object.getOwnPropertyDescriptor(value,String(i));if(!d||!Object.hasOwn(d,"value"))throw unavailable();
+    const row=record(d.value,["credentialHash","scope"]);
+    if(!token(row.credentialHash)||!token(row.scope)||seen.has(row.credentialHash))throw unavailable();
+    seen.add(row.credentialHash);clean.push(Object.freeze(row));
+  }
+  if(!clean.length)throw unavailable();
+  return Object.freeze(clean);
+}
+const contractIdentity=["route","revision","tariff","providerAccount","credentialGeneration","transportGeneration","adapterId","protocol"];
+function captureAuthority(raw,authorityId,keyId){
+  const source=record(raw,["authorityId","commitmentKeyId","enrollments","loadPublishedInput","resolveContract","resolveCredential","requestBounds"]);
+  if(source.authorityId!==authorityId||source.commitmentKeyId!==keyId||![source.loadPublishedInput,source.resolveContract,source.resolveCredential,source.requestBounds].every(fn=>typeof fn==="function"))throw unavailable();
+  return Object.freeze({enrollments:captureEnrollments(source.enrollments),
+    loadPublishedInput:source.loadPublishedInput,requestBounds:source.requestBounds,
+    async resolveContract(identity){
+      const contract=record(await source.resolveContract(identity),[...contractIdentity,"authority","quotePrepared","extractReceipt","verifyReceipt"]);
+      if(!contractIdentity.every(k=>contract[k]===identity[k])||typeof contract.authority!=="string"||![contract.quotePrepared,contract.extractReceipt,contract.verifyReceipt].every(fn=>typeof fn==="function"))throw unavailable();
+      return Object.freeze(contract);
+    },
+    async resolveCredential(input){
+      const {identity}=input;
+      const verified=record(await source.resolveCredential(input),["providerAccount","credentialGeneration","transportGeneration","credential"]);
+      if(verified.providerAccount!==identity.providerAccount||verified.credentialGeneration!==identity.credentialGeneration||verified.transportGeneration!==identity.transportGeneration||
+        typeof verified.credential!=="string"||verified.credential.length<1||verified.credential.length>8192||!/^[\x21-\x7e]+$/.test(verified.credential))throw unavailable();
+      // Actual key value crosses only the internal trusted dispatch boundary.
+      return verified.credential;
+    },
+  });
+}
+function bounded(work,ms,ctx){
+  const controller=new AbortController();let timer;
+  const actual=Promise.resolve().then(()=>work(controller.signal));
+  const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();
+    // This is request-scoped cleanup only. A late result is never installed
+    // by the bootstrap state machine after the timeout.
+    try{ctx?.waitUntil(actual.catch(()=>{}));}catch{}
+    reject(unavailable());},ms);});
+  return Promise.race([actual,timeout]).finally(()=>clearTimeout(timer));
+}
+export function createWorkerV2Bootstrap({bindings,loadAuthority,installRuntime,timeoutMs=5000}={}){
+  if(!Number.isSafeInteger(timeoutMs)||timeoutMs<100||timeoutMs>15000||typeof installRuntime!=="function")throw unavailable();
+  let state="uninstalled";
+  const enabled=()=>bindings?.GATEWAY_V2_RUNTIME_ENABLED==="1";
+  async function ensure(ctx){
+    if(!enabled())return "disabled";
+    if(state!=="uninstalled")return state;
+    // Workerd cannot await another invocation's in-flight I/O. This state
+    // is only an isolate-local marker; later requests fail closed, not wait.
+    state="installing";
+    try{
+      if(typeof loadAuthority!=="function"||bindings?.GATEWAY_V2_DATABASE_ENABLED!=="1")throw unavailable();
+      const db=createV2DatabaseExecutorFromBindings(bindings);
+      const authorityId=bindings.GATEWAY_V2_PUBLICATION_AUTHORITY_ID,keyId=bindings.GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_ID;
+      const keyHex=bindings.GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_HEX;
+      if(!db||!token(authorityId)||!token(keyId)||!token(keyHex))throw unavailable();
+      const key=Buffer.from(keyHex,"hex");
+      // Do not pass the dedicated DB URL, commitment key, arbitrary binding
+      // values or environment object to a registry loader.
+      const source=captureAuthority(await bounded(signal=>loadAuthority({authorityId,commitmentKeyId:keyId,signal}),timeoutMs,ctx),authorityId,keyId);
+      const installed=await bounded(()=>installRuntime({query:db.query,publicationAuthority:{authority:authorityId,commitmentKeyId:keyId,privateCommitmentKey:key},...source}),timeoutMs,ctx);
+      if(installed!==true)throw unavailable();
+      state="installed";
+    }catch{
+      // No repeated or ambiguous installer attempts in this isolate. Even
+      // if a late installation finishes, this wrapper never forwards v2.
+      state="unavailable";
+    }
+    return state;
+  }
+  return Object.freeze({enabled,ensure});
+}
