@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createWorkerV2Bootstrap } from "./worker-bootstrap.js";
+import { cleanupTracker } from "./local-ingress-adapter.js";
 const hex=c=>c.repeat(64);
 const bindings={GATEWAY_V2_RUNTIME_ENABLED:"1",GATEWAY_V2_DATABASE_ENABLED:"1",GATEWAY_V2_DATABASE_URL:"postgresql://fixture:fixture@fixture.neon.tech/fixture",GATEWAY_V2_PUBLICATION_AUTHORITY_ID:hex("a"),GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_ID:hex("b"),GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_HEX:hex("c")};
 const identity={route:hex("0"),revision:hex("1"),tariff:hex("2"),providerAccount:hex("3"),credentialGeneration:hex("4"),transportGeneration:hex("5"),adapterId:"native-openai-chat-v1",protocol:"openai-chat"};
@@ -38,4 +39,16 @@ test("concurrent request never awaits another invocation's startup and late inst
  assert.equal(await b.ensure(),"installing");finishLoad(source());assert.equal(await first,"installed");assert.equal(installCalls,1);
  let finishInstall;const late=make({timeoutMs:100,installRuntime:()=>new Promise(r=>finishInstall=r)});
  assert.equal(await late.ensure(),"unavailable");finishInstall(true);await tick();assert.equal(await late.ensure(),"unavailable");
+});
+
+
+test("ignored startup cancellation remains request-owned until actual completion",async()=>{
+  let finishInstall;
+  const tracker=cleanupTracker();
+  const b=make({timeoutMs:100,installRuntime:()=>new Promise(resolve=>finishInstall=resolve)});
+  assert.equal(await b.ensure({cleanup:tracker}),"unavailable");
+  assert.equal(tracker.pending(),1); // loader resolved, installer still owns work
+  assert.equal(await b.ensure({cleanup:cleanupTracker()}),"unavailable");
+  finishInstall(true);await tracker.wait();assert.equal(tracker.pending(),0);
+  assert.equal(await b.ensure(),"unavailable");
 });

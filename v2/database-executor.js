@@ -2,10 +2,15 @@
 // fail-open metrics role, and never accept SQL text from HTTP input.
 import { neon } from "@neondatabase/serverless";
 import { V2_SQL } from "./database-statements.js";
-const counts=new Map([[V2_SQL.claim,13],[V2_SQL.grant,4],[V2_SQL.lookup,3],[V2_SQL.settle,8],[V2_SQL.logicalClaim,3],[V2_SQL.publish,9],[V2_SQL.restore,1]]);
+const counts=new Map([[V2_SQL.claim,13],[V2_SQL.grant,4],[V2_SQL.lookup,3],[V2_SQL.settle,8],[V2_SQL.claimProviderBound,15],[V2_SQL.grantProviderBound,4],[V2_SQL.bindProviderRequest,8],[V2_SQL.lookupProviderRequest,4],[V2_SQL.settleProviderBound,17],[V2_SQL.logicalClaim,3],[V2_SQL.publish,9],[V2_SQL.restore,1]]);
 const token=v=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v);
 const integer=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
 const uuid=v=>typeof v==="string"&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
+const providerKey=v=>typeof v==="string"&&/^key_[A-Z0-9]{26}$/.test(v);
+const providerRequest=v=>typeof v==="string"&&/^req_[A-Z0-9]{26}$/.test(v);
+const nativeModel=v=>typeof v==="string"&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(v)&&! /^(auto|beta-auto|manual-router|custom-router-.*)$/i.test(v);
+const positiveNano=v=>typeof v==="string"&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n;
+const providerStatements=new Set([V2_SQL.claimProviderBound,V2_SQL.grantProviderBound,V2_SQL.bindProviderRequest,V2_SQL.lookupProviderRequest,V2_SQL.settleProviderBound]);
 const MAX_RESULT=512*1024;
 function invalid(){return Error("v2_database_invalid_query");}
 function unavailable(){return Error("v2_database_unconfirmed");}
@@ -58,12 +63,29 @@ function parameters(statement,args){
     if(typeof value!=="string"||value.length===0||value.length>512||/[\u0000-\u001f\u007f]/.test(value))throw invalid();
     params.push(value);
   }
+  if(providerStatements.has(statement)){
+    if(!token(params[0])||!token(params[1])||!uuid(params[2])||!token(params[3]))throw invalid();
+    if(statement===V2_SQL.claimProviderBound&&(
+      params[4]!=="conifer"||!params.slice(5,9).every(token)||params[9]!=="paid"||
+      !positiveNano(params[10])||params[10]!==params[11]||!token(params[12])||!providerKey(params[13])||!nativeModel(params[14])
+    ))throw invalid();
+    if(statement===V2_SQL.bindProviderRequest&&(params[4]!=="conifer"||!token(params[5])||!providerKey(params[6])||!providerRequest(params[7])))throw invalid();
+    if(statement===V2_SQL.settleProviderBound&&(
+      params[4]!=="conifer"||!token(params[5])||!providerKey(params[6])||!providerRequest(params[7])||
+      !nativeModel(params[8])||!token(params[9])||!positiveNano(params[10])||params[10]!==params[11]||
+      params[12]!=="succeeded"||!params.slice(13,17).every(token)
+    ))throw invalid();
+  }
   return params;
 }
 const results=new Map([
   [V2_SQL.claim,new Set(["invalid","provider_unenrolled","unenrolled","conflict","duplicate","provider_budget","provider_availability","provider_capacity","budget"])],
   [V2_SQL.grant,new Set(["not_reserved"])],
   [V2_SQL.settle,new Set(["invalid","unresolved","conflict","settled"])],
+  [V2_SQL.claimProviderBound,new Set(["invalid","provider_unenrolled","unenrolled","conflict","duplicate","provider_budget","provider_availability","provider_capacity","budget"])],
+  [V2_SQL.grantProviderBound,new Set(["not_reserved"])],
+  [V2_SQL.bindProviderRequest,new Set(["unresolved","conflict","bound"])],
+  [V2_SQL.settleProviderBound,new Set(["invalid","unresolved","conflict","settled"])],
   [V2_SQL.logicalClaim,new Set(["claimed","duplicate","conflict","unenrolled","unresolved","invalid"])],
   [V2_SQL.publish,new Set(["published","invalid","unenrolled","stale","identity_conflict"])],
 ]);
@@ -71,6 +93,7 @@ const revisionText=v=>typeof v==="string"&&/^(0|[1-9][0-9]{0,15})$/.test(v)&&int
 const textField=name=>[name,25];
 const resultColumns=new Map([
   [V2_SQL.lookup,[textField("attempt"),textField("quoteDigest"),textField("state"),["dispatchGranted",16]]],
+  [V2_SQL.lookupProviderRequest,["provider_request_id","authority","provider_account","expected_key_id"].map(textField)],
   [V2_SQL.restore,[...['publicationRevision','bindingRevision','snapshotId','commitmentKeyId','commitmentKeyCheck'].map(textField),["routeWitnesses",3802]]],
 ]);
 function checkedResult(statement,params,result){
@@ -84,7 +107,7 @@ function checkedResult(statement,params,result){
   return checkedRows(statement,params,Object.getOwnPropertyDescriptor(result,"rows")?.value);
 }
 function checkedRows(statement,params,rows){
-  const optional=statement===V2_SQL.lookup||statement===V2_SQL.restore;
+  const optional=statement===V2_SQL.lookup||statement===V2_SQL.restore||statement===V2_SQL.lookupProviderRequest;
   const clean=denseArray(rows,optional?0:1,1,unavailable);
   if(!clean.length)return clean;
   if(statement===V2_SQL.lookup){
@@ -92,6 +115,11 @@ function checkedRows(statement,params,rows){
     if(!uuid(row.attempt)||!token(row.quoteDigest)||row.quoteDigest!==params[2]||typeof row.dispatchGranted!=="boolean"||
        !["held","succeeded","failed_known","refused_before_dispatch"].includes(row.state)||
        (row.state==="refused_before_dispatch"&&row.dispatchGranted)||(row.state!=="held"&&row.state!=="refused_before_dispatch"&&!row.dispatchGranted))throw unavailable();
+    return [row];
+  }
+  if(statement===V2_SQL.lookupProviderRequest){
+    const row=record(clean[0],["provider_request_id","authority","provider_account","expected_key_id"],unavailable);
+    if(!providerRequest(row.provider_request_id)||row.authority!=="conifer"||!token(row.provider_account)||!providerKey(row.expected_key_id))throw unavailable();
     return [row];
   }
   if(statement===V2_SQL.restore){
@@ -103,7 +131,7 @@ function checkedRows(statement,params,rows){
   }
   const row=record(clean[0],["result"],unavailable);
   if(typeof row.result!=="string"||(!results.get(statement)?.has(row.result)&&
-    !((statement===V2_SQL.claim||statement===V2_SQL.grant)&&uuid(row.result)&&row.result===params[2])))throw unavailable();
+    !((statement===V2_SQL.claim||statement===V2_SQL.grant||statement===V2_SQL.claimProviderBound||statement===V2_SQL.grantProviderBound)&&uuid(row.result)&&row.result===params[2])))throw unavailable();
   return [row];
 }
 function connectionValid(value){

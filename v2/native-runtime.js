@@ -5,6 +5,7 @@ import { createDurableRoutePublicationAuthority } from "./durable-route-publicat
 import { compileTrustedRouteTable } from "./trusted-route-table.js";
 import { createServerAdmissionAuthority, createDurableLogicalOperationFence } from "./server-admission-authority.js";
 import { createAccountingStore } from "./accounting-store.js";
+import { isConiferNamedPrepaidContract } from "./conifer-named-prepaid-contract.js";
 import { createBoundedRouteOrchestrator } from "./orchestration-harness.js";
 import { createProviderHealthPolicy, createRouteHealth, decideProviderAttempt, claimProviderHealthAttempt, settleProviderHealthAttempt } from "./provider-health.js";
 import { nativeRequestHeaders } from "./native-request.js";
@@ -16,7 +17,11 @@ const unavailable=Object.freeze({status:"authority_unavailable"});
 const hash=value=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const contractFields=["route","revision","tariff","providerAccount","credentialGeneration","transportGeneration","adapterId","protocol"];
 const matches=(contract,id)=>contract&&contractFields.every(k=>contract[k]===id[k])&&
-  typeof contract.authority==="string"&&typeof contract.quotePrepared==="function"&&typeof contract.extractReceipt==="function"&&typeof contract.verifyReceipt==="function";
+  typeof contract.authority==="string"&&typeof contract.quotePrepared==="function"&&
+  (contract.authority==="conifer"?isConiferNamedPrepaidContract(contract):
+    typeof contract.extractReceipt==="function"&&typeof contract.verifyReceipt==="function");
+const coniferNative=prepared=>[null,"bearer"].includes(prepared?.authStyle)&&
+  prepared?.native?.protocol==="openai-chat"&&prepared.native.url==="https://gateway-api.conifer.build/v1/chat/completions";
 
 // Bound the await, not the underlying effect. Late callbacks remain in the
 // local ownership set until they actually settle. A timeout can never imply
@@ -94,14 +99,18 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
       const id=table.inspect(handle),prepared=table.prepare(handle,request);
       if(!id||!prepared.ok)return unavailable;
       const contract=await bounded(()=>resolveContract(id),{signal});
-      const enrolled=contract&&Object.freeze({...Object.fromEntries(contractFields.map(k=>[k,contract[k]])),authority:contract.authority,quotePrepared:contract.quotePrepared,extractReceipt:contract.extractReceipt,verifyReceipt:contract.verifyReceipt});
-      // Missing explicit enrollment never silently chooses another provider.
-      if(!matches(enrolled,id)||allowUpstream(prepared.native.url)!==true)return unavailable;
+      // Conifer is a distinct provider-bound lane; arbitrary ordinary
+      // receipt callbacks cannot bypass its authenticated correlation.
+      const conifer=contract?.authority==="conifer";
+      if(!matches(contract,id)||allowUpstream(prepared.native.url)!==true||
+        (new URL(prepared.native.url).hostname==="gateway-api.conifer.build"&&!conifer)||
+        (conifer&&(!coniferNative(prepared)||mode!=="paid")))return unavailable;
+      const enrolled=conifer?contract:Object.freeze({...Object.fromEntries(contractFields.map(k=>[k,contract[k]])),authority:contract.authority,quotePrepared:contract.quotePrepared,extractReceipt:contract.extractReceipt,verifyReceipt:contract.verifyReceipt});
       if(!health.has(id.healthKey)&&health.size>=1024)return unavailable;
       if(!health.has(id.healthKey))health.set(id.healthKey,createRouteHealth(id.healthKey,id.credentialGeneration));
       const candidate={snapshotId:id.snapshotId,modelId:id.modelId,protocol:id.protocol,routeKey:id.healthKey,routeRevision:id.routeRevision,
         routeAuthorityId:id.credentialGeneration,eligible:true,budgetAuthorized:true,configuredFree:id.configuredFree,health:health.get(id.healthKey)};
-      eligible.push({handle,id,prepared,enrolled,candidate,cleanup:cleanupTracker(),lease:null,settled:false,invoked:false,terminalTail:[],streamCompleted:false});
+      eligible.push({handle,id,prepared,enrolled,candidate,conifer,boundRequestId:null,cleanup:cleanupTracker(),lease:null,settled:false,invoked:false,terminalTail:[],streamCompleted:false});
     }
     if(!eligible.length||eligible.some(r=>r.id.modelId!==eligible[0].id.modelId))return unavailable;
     const common={requestKey:operationId,snapshotId:table.snapshotId,modelId:eligible[0].id.modelId,protocol,freeOnly:mode==="free",
@@ -120,7 +129,7 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
       const local=claimProviderHealthAttempt(health.get(r.id.healthKey),now(),policy);
       if(local.kind!=="claimed")return "health_unavailable";
       health.set(r.id.healthKey,local.state);r.lease=local.lease;
-      const status=await durable.claim(x);
+      const status=r.conifer?await durable.claimProviderBound({...x,expectedKeyId:r.enrolled.expectedKeyId,nativeModel:r.enrolled.nativeModel}):await durable.claim(x);
       if(["provider_availability","provider_budget"].includes(status)){
         r.candidate.budgetAuthorized=false;
         health.set(r.id.healthKey,settleProviderHealthAttempt(health.get(r.id.healthKey),r.lease,{kind:"local_excluded",attemptReleased:true},now(),policy));
@@ -129,14 +138,25 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
           routeKey:r.id.healthKey,routeRevision:r.id.routeRevision,routeAuthorityId:r.id.credentialGeneration,outcome:"local_excluded",localExclusionReason:status,
           dispatchProofKind:"pre_admission_excluded",dispatchProofId:hash(x.operationHash),grantState:"never_granted",dispatchState:"verified_not_dispatched",
           attemptReleased:true,charge:"verified_none",providerEffects:"verified_none",downstream:"uncommitted",toolEffects:"none"});
-      } else if(status===x.attempt)attemptRoutes.set(x.attempt,r);
+      } else if(status===x.attempt){r.claimQuote=x.quote;attemptRoutes.set(x.attempt,r);}
       // Definite caller-budget/duplicate refusal occurred before reservation
       // but cannot authorize another route. Uncertain acknowledgments retain lease.
       else if(["budget","duplicate","conflict","unenrolled","provider_unenrolled","provider_capacity","invalid"].includes(status)){
         health.set(r.id.healthKey,settleProviderHealthAttempt(health.get(r.id.healthKey),r.lease,{kind:"cancelled",attemptReleased:true},now(),policy));r.lease=null;
       }
       return status;
-    },async settle(x){const status=await durable.settle(x);const r=attemptRoutes.get(x.attempt);if(status==="settled"&&r)r.settled=x.state;return status;}};
+    },async grantDispatch(x){
+      const r=attemptRoutes.get(x.attempt);
+      if(!r)return "not_reserved";
+      return r.conifer?durable.grantProviderBound(x):durable.grantDispatch(x);
+    },async settle(x){
+      const r=attemptRoutes.get(x.attempt);
+      if(!r)return "unresolved";
+      const status=r.conifer?await durable.settleProviderBound({...x,providerAccount:r.id.providerAccount,
+        expectedKeyId:r.enrolled.expectedKeyId,providerRequestId:r.boundRequestId,nativeModel:r.enrolled.nativeModel,route:r.id.route,revision:r.id.revision,tariff:r.id.tariff,requestDigest:r.claimQuote?.requestDigest}):await durable.settle(x);
+      if(status==="settled")r.settled=x.state;
+      return status;
+    }};
     const contracts=routes.map(r=>({authority:r.enrolled.authority,route:r.id.route,revision:r.id.revision,tariff:r.id.tariff,providerAccount:r.id.providerAccount,model:r.id.modelId,protocol,
       quote(raw){if(!bounded.hasCapacity())throw Error("runtime_callback_unavailable");const prepared=table.prepare(r.handle,raw);if(!prepared.ok)throw Error("unbound_native_quote");const quote=r.enrolled.quotePrepared({native:prepared.native,identity:r.id,requestDigest:hash([raw,nativeIntent]),mode});
         if(quote&&typeof quote.then==="function"){bounded.trackIssued(quote,r.cleanup);throw Error("async_native_quote_unsupported");}
@@ -147,9 +167,73 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
         if(!prepared.ok||signal?.aborted||now()>=deadline||allowUpstream(prepared.native.url)!==true)throw Error("unavailable_native_dispatch");
         // The credential value exists only inside this dispatch. Do not log
         // it, expose provider headers, or accept a caller's key as provider key.
-        const key=await bounded(()=>resolveCredential({credentialRef:prepared.credentialRef,identity:r.id}),{signal,tracker:r.cleanup});
+        const credential=await bounded(()=>resolveCredential({credentialRef:prepared.credentialRef,identity:r.id,
+          ...(r.conifer?{expectedKeyId:r.enrolled.expectedKeyId}:{})}),{signal,tracker:r.cleanup});
+        let key=credential;
+        if(r.conifer){
+          // A generic string has no proven association to the prepaid key
+          // generation. Require the exact trusted resolver record instead.
+          const fields=["key","providerAccount","credentialGeneration","expectedKeyId"];
+          if(!credential||Object.getPrototypeOf(credential)!==Object.prototype||
+            Reflect.ownKeys(credential).length!==fields.length||
+            !fields.every(k=>Object.hasOwn(Object.getOwnPropertyDescriptor(credential,k)??{},"value"))||
+            credential.providerAccount!==r.id.providerAccount||credential.credentialGeneration!==r.id.credentialGeneration||
+            credential.expectedKeyId!==r.enrolled.expectedKeyId)throw Error("unbound_conifer_credential");
+          key=credential.key;
+        }
         if(typeof key!=="string"||key.length===0||signal?.aborted||now()>=deadline)throw Error("unavailable_provider_credential");
-        const response=await bounded(()=>fetchImpl(prepared.native.url,{method:"POST",headers:nativeRequestHeaders({authStyle:prepared.authStyle,anthropicVersion:prepared.anthropicVersion},protocol,key),body:JSON.stringify(prepared.native.body),signal,redirect:"manual"}),{signal,tracker:r.cleanup,timeoutMs:maxProviderHeaderMs,onLateValue:late=>late?.body?.cancel()});
+        const headers=nativeRequestHeaders({authStyle:prepared.authStyle,anthropicVersion:prepared.anthropicVersion},protocol,key);
+        if(r.conifer){
+          if(!coniferNative(prepared))throw Error("unbound_conifer_native_request");
+          const extra=r.enrolled.prepareProviderHeaders({attempt:ctx.attempt,quote:ctx.quote});
+          const cap=extra?.["x-conifer-max-cost-nanousd"],idempotency=extra?.["Idempotency-Key"];
+          if(cap!==ctx.quote.maxProviderNano||idempotency!==ctx.attempt)throw Error("unbound_conifer_quote_headers");
+          headers["x-conifer-max-cost-nanousd"]=cap;
+          headers["Idempotency-Key"]=idempotency;
+        }
+        const response=await bounded(()=>fetchImpl(prepared.native.url,{method:"POST",headers,body:JSON.stringify(prepared.native.body),signal,redirect:"manual"}),{signal,tracker:r.cleanup,timeoutMs:maxProviderHeaderMs,onLateValue:late=>late?.body?.cancel()});
+        const providerContext=Object.freeze({scope,attempt:ctx.attempt,operationHash:ctx.operationHash,quote:ctx.quote,quoteDigest:ctx.quote.quoteDigest});
+        const readConiferReceipt=async()=>{
+          const boundRequestId=r.boundRequestId;
+          if(!boundRequestId||signal.aborted)return null;
+          // The read-only callback has its own bounded transport abort.
+          // An abandoned reader/cancellation remains tracked until it settles.
+          const controller=new AbortController();
+          const abort=()=>controller.abort();
+          signal.addEventListener("abort",abort,{once:true});
+          const timer=setTimeout(abort,Math.min(maxCallbackMs,Math.max(1,deadline-now())));
+          timer.unref?.();
+          if(signal.aborted)abort();
+          const safeReceiptFetch=(url,options)=>{
+            if(url!=="https://gateway-api.conifer.build/v1/requests/"+boundRequestId||
+              allowUpstream(url)!==true||options?.method!=="GET"||options?.redirect!=="manual"||
+              options.signal!==controller.signal)throw Error("invalid_conifer_receipt_transport");
+            return fetchImpl(url,options);
+          };
+          try{
+            const body=await bounded(()=>r.enrolled.readPostedReceipt({boundRequestId,key,fetchImpl:safeReceiptFetch,signal:controller.signal,identity:r.id,context:providerContext}),{signal:controller.signal,tracker:r.cleanup});
+            return Object.freeze({body,boundRequestId});
+          }finally{
+            clearTimeout(timer);signal.removeEventListener("abort",abort);
+            // On timeout either bounded's timer or our abort can win. Both
+            // close the receipt reader without releasing unresolved ownership.
+            controller.abort();
+          }
+        };
+        if(r.conifer){
+          const requestId=r.enrolled.observeResponseBinding({headers:response.headers,status:response.status,responseURL:response.url,redirected:response.redirected,identity:r.id,context:providerContext});
+          let acknowledged;
+          try {
+            if(typeof requestId!=="string"||!/^req_[A-Z0-9]{26}$/.test(requestId))throw Error("conifer_binding_missing");
+            acknowledged=await durable.bindProviderRequest({...providerContext,authority:"conifer",providerAccount:r.id.providerAccount,
+              expectedKeyId:r.enrolled.expectedKeyId,providerRequestId:requestId});
+            if(acknowledged!=="bound")throw Error("conifer_binding_unconfirmed");
+            r.boundRequestId=requestId;
+          } catch {
+            if(response.body)r.cleanup.track(response.body.cancel().catch(()=>{}));
+            throw Error("conifer_binding_unconfirmed");
+          }
+        }
         if(!response.ok){
           if(response.body)r.cleanup.track(response.body.cancel().catch(()=>{}));
           // HTTP status is not proof of no provider execution or charge.
@@ -171,11 +255,20 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
           terminalFence:{hold(bytes){r.terminalTail.push({status:response.status,contentType,bytes});}},
           onStreamValue:collect,onNonstreamValue:collect,onStreamStart(){},onOutcome(value){outcome=value;},onProgress(){}});
         r.streamCompleted=streamEnded;
-        const rawReceipt=await bounded(()=>r.enrolled.extractReceipt({headers:response.headers,status:response.status,usage,
+        const rawReceipt=r.conifer?await readConiferReceipt():await bounded(()=>r.enrolled.extractReceipt({headers:response.headers,status:response.status,usage,
           streamOutcome:outcome?.snapshot()??null,streamEnded,body:buffered,identity:r.id,context:{attempt:ctx.attempt,operationHash:ctx.operationHash,quote:ctx.quote}}),{tracker:r.cleanup});
         return {receipt:rawReceipt,value:buffered===null?undefined:{status:response.status,contentType,body:buffered}};
       },
-      verify:async(raw,ctx)=>bounded(()=>r.enrolled.verifyReceipt(raw,{...ctx,identity:r.id}),{tracker:r.cleanup}),
+      verify:async(raw,ctx)=>{
+        if(!r.conifer)return bounded(()=>r.enrolled.verifyReceipt(raw,{...ctx,identity:r.id}),{tracker:r.cleanup});
+        if(!raw||raw.boundRequestId!==r.boundRequestId)return null;
+        const durableBinding=await durable.lookupProviderRequest(ctx);
+        if(!durableBinding||durableBinding.provider_request_id!==r.boundRequestId||
+          durableBinding.expected_key_id!==r.enrolled.expectedKeyId||durableBinding.provider_account!==r.id.providerAccount||
+          durableBinding.authority!=="conifer")return null;
+        return bounded(()=>r.enrolled.verifyPostedReceipt({body:raw.body,boundRequestId:r.boundRequestId,
+          identity:r.id,context:ctx,durableBinding}),{tracker:r.cleanup});
+      },
       async cleanupComplete(){
         await Promise.resolve();
         if(r.cleanup.pending())return false;

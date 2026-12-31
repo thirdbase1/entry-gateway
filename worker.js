@@ -14,7 +14,7 @@ import { httpServerHandler } from "cloudflare:node";
 import { env, waitUntil } from "cloudflare:workers";
 import app, { installCloudflareWaitUntil, installCloudflareV2Bootstrap, installGatewayV2NativeRuntime } from "./server.js";
 import { createWorkerV2Bootstrap } from "./v2/worker-bootstrap.js";
-import { loadWorkerV2Authority } from "./v2/worker-authority-source.js";
+import { createWorkerV2AuthoritySource } from "./v2/worker-authority-source.js";
 
 installCloudflareWaitUntil(waitUntil);
 
@@ -26,7 +26,7 @@ app.listen(PORT, () => {
 
 const bootstrap = createWorkerV2Bootstrap({
   bindings: env,
-  loadAuthority: loadWorkerV2Authority,
+  loadAuthority: createWorkerV2AuthoritySource(env),
   installRuntime: installGatewayV2NativeRuntime,
 });
 installCloudflareV2Bootstrap(bootstrap);

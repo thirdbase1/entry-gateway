@@ -15,13 +15,14 @@ not intercepted by this bootstrap.
 
 ## Explicit deployment prerequisites
 
-The current deployment authority source in `v2/worker-authority-source.js` is
-**null**, not a working registry, secret manager or provider enrollment. No
-live authority was available to install in this repository. A reviewed private
-deployment module must explicitly supply that trusted source; do not replace
-it with arbitrary remote code, caller input, legacy route JSON, provider
-environment variables, or metrics credentials. Enabling an environment flag
-alone does not authorize the new runtime.
+The actual Worker authority source now accepts an explicit, private,
+operator-provisioned registry binding under the strict
+[operator configuration contract](v2-operator-authority-config.md). No real
+registry or provider credential is enrolled by this repository. Missing
+configuration, unsupported receipt contract IDs, stale committed policy and
+missing or mismatched credential bindings fail closed. Never derive authority
+from legacy route JSON, public HTTP input, metrics credentials or arbitrary
+remote code.
 
 The Worker requires these explicitly configured bindings before installation:
 
@@ -45,8 +46,8 @@ put real credentials in source, logs, README, or an untrusted client.
 
 ## Trusted authority source contract
 
-A loader is installed **by code** at deployment, not looked up from a
-caller-supplied module name or dynamic URL. It receives only the exact expected
+The reviewed loader is installed **by code** at deployment, not looked up from
+a caller-supplied module name or dynamic URL. It receives only the exact expected
 `authorityId`, `commitmentKeyId` and an abort signal, not the database URL,
 commitment key or the Worker's environment object. It returns a plain, exact
 internal record containing:
