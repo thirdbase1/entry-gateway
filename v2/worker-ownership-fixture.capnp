@@ -9,6 +9,7 @@ const config :Workerd.Config = (
         (name = "v2/local-ingress-adapter.js", esModule = embed "local-ingress-adapter.js"),
         (name = "v2/native-response.js", esModule = embed "native-response.js"),
         (name = "stream-outcome.js", esModule = embed "../stream-outcome.js"),
+        (name = "sse-line-decoder.js", esModule = embed "../sse-line-decoder.js"),
         (name = "nonstream-outcome.js", esModule = embed "../nonstream-outcome.js"),
         (name = "upstream-abort.js", esModule = embed "../upstream-abort.js")
       ],

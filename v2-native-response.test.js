@@ -6,7 +6,7 @@ import { installLoopbackDispatcher } from "./v2/test-loopback-dispatcher.js";
 
 const data = value => `data: ${typeof value === "string" ? value : JSON.stringify(value)}\n\n`;
 const body = data({ choices: [{ delta: { content: "hello 🌍" }, finish_reason: null }] }) + data({ choices: [{ delta: {}, finish_reason: "stop" }], usage: {prompt_tokens: 12,completion_tokens: 2} }) + data("[DONE]");
-function fixture({response, protocol="openai-chat", stream=true, maxNonstreamBytes, write}={}) {
+function fixture({response, protocol="openai-chat", stream=true, maxNonstreamBytes, maxSseEventChars, write}={}) {
   const signal = new AbortController();
   const sink = new EventEmitter();
   const output=[]; const values=[]; const progress=[];
@@ -15,7 +15,7 @@ function fixture({response, protocol="openai-chat", stream=true, maxNonstreamByt
   sink.end = ()=>{ended=true};
   sink.send = text=>{output.push(Buffer.from(text));ended=true};
   return {sink,signal,output,values,progress,ended:()=>ended,started:()=>started,outcome:()=>outcome,
-    forward:()=>forwardNativeResponse({response,protocol,action:stream?"streamGenerateContent":"generateContent",outgoingBody:{stream},sink,abort:{signal:signal.signal,isAborted:()=>signal.signal.aborted},maxNonstreamBytes,
+    forward:()=>forwardNativeResponse({response,protocol,action:stream?"streamGenerateContent":"generateContent",outgoingBody:{stream},sink,abort:{signal:signal.signal,isAborted:()=>signal.signal.aborted},maxNonstreamBytes,maxSseEventChars,
       onNonstreamValue:v=>values.push(v),onStreamValue:v=>values.push(v),onStreamStart:()=>started++,onOutcome:o=>outcome=o,onProgress:p=>progress.push(p)})};
 }
 function streamed(chunks, onCancel=()=>{}) {
@@ -107,4 +107,14 @@ test("32 concurrent oversized synthetic responses never commit partial JSON",asy
   const results=await Promise.allSettled(all.map(f=>f.forward()));
   assert.equal(results.filter(r=>r.status==="rejected" && /upstream_nonstream_body_too_large/.test(String(r.reason))).length,32);
   assert.ok(all.every(f=>f.output.length===0 && f.values.length===0 && !f.ended()));
+});
+
+test("v2 forwarding applies configured observational line limit to complete ignored fields", async()=>{
+  const fixtures=[["abcdefghij\n"],["abc","defghij\n"],["abcdefghij"]];
+  for(const chunks of fixtures){
+    const f=fixture({response:streamed(chunks.map(x=>Buffer.from(x))),maxSseEventChars:8});
+    await assert.rejects(f.forward(),{message:"upstream_stream_frame_too_large"});
+    assert.equal(f.ended(),false);
+    assert.equal(f.values.length,0);
+  }
 });

@@ -1,4 +1,5 @@
 import { createStreamOutcome, MAX_SSE_EVENT_CHARS } from "../stream-outcome.js";
+import { createSseLineDecoder } from "../sse-line-decoder.js";
 import { nonstreamFailure } from "../nonstream-outcome.js";
 import { waitForResponseDrain } from "../upstream-abort.js";
 
@@ -94,8 +95,8 @@ export async function forwardNativeResponse({
   const outcome = createStreamOutcome(protocol, now, expectedCandidates, onStreamValue);
   onOutcome(outcome);
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "", streamBytes=0;
+  const lineDecoder = createSseLineDecoder(line => outcome.observeLine(line), maxSseEventChars);
+  let streamBytes=0;
   try {
     for (;;) {
       checkAbort(abort);
@@ -104,11 +105,7 @@ export async function forwardNativeResponse({
       streamBytes += value.byteLength;
       if(streamBytes>maxStreamBytes)throw failure("upstream_stream_body_too_large");
       outcome.observeBytes();
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      if (buffer.length > maxSseEventChars) throw failure("upstream_stream_frame_too_large");
-      for (const line of lines) outcome.observeLine(line);
+      lineDecoder.push(value);
       const progress = outcome.snapshot();
       onProgress(progress);
       const terminalFailure = response.ok && progress.doneMarker ? outcome.failure() : null;
@@ -117,8 +114,7 @@ export async function forwardNativeResponse({
       if (!sink.write(value)) await waitForResponseDrain(sink, abort.signal);
     }
     checkAbort(abort);
-    buffer += decoder.decode();
-    if (buffer.length) outcome.observeLine(buffer);
+    lineDecoder.finish();
     outcome.finish();
     onProgress(outcome.snapshot());
     const problem = response.ok ? outcome.failure() : null;

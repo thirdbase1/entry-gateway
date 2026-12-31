@@ -22,6 +22,7 @@ import { evaluateSpendLimit, secondsUntilNextWatMidnight } from "./spend-guard.j
 import { getOrCreateCachedContent } from "./gemini-cache.js";
 import { createUpstreamAbort, waitForResponseDrain } from "./upstream-abort.js";
 import { createStreamOutcome, MAX_SSE_EVENT_CHARS } from "./stream-outcome.js";
+import { createSseLineDecoder } from "./sse-line-decoder.js";
 import { nonstreamFailure } from "./nonstream-outcome.js";
 import { validateStartupConfig } from "./config-validation.js";
 import { applyTimeTier, nextPricingBoundaryMs, scheduleOfRoute, tierNameOf } from "./pricing-schedule.js";
@@ -1818,17 +1819,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
           try { usage = mergeUsage(usage, usageOf(value)); } catch {}
         });
         const reader = response.body.getReader();
-        // Persistent decoder + carry-over buffer: an SSE "data: {...}" frame
-        // (especially the final one carrying usage) can land split across two
-        // separate reader.read() chunks at the TCP level. Decoding each chunk
-        // in isolation and splitting on \n without keeping the trailing
-        // partial line meant that split frame silently failed JSON.parse and
-        // got swallowed by the catch -- usage (and any other data in that
-        // frame) was just lost. Buffering the leftover across iterations and
-        // using {stream:true} on the decoder for multi-byte-safe decoding
-        // fixes this.
-        const decoder = new TextDecoder();
-        let buffer = "";
+        const lineDecoder = createSseLineDecoder(line => streamOutcome.observeLine(line), MAX_SSE_EVENT_CHARS);
         while (true) {
           if (upstreamAbort.isAborted()) {
             // Client is gone: cancel the reader so the upstream connection is
@@ -1842,20 +1833,9 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
           const { done, value } = await reader.read();
           if (done) break;
           streamOutcome.observeBytes();
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? ""; // keep the last (possibly incomplete) line for next round
-          if (buffer.length > MAX_SSE_EVENT_CHARS) {
-            const error = new Error("upstream_stream_frame_too_large");
-            error.streamOutcome = error.message;
+          try { lineDecoder.push(value); } catch (error) {
             try { await reader.cancel(error); } catch {}
             throw error;
-          }
-          for (const line of lines) {
-            try { streamOutcome.observeLine(line); } catch (error) {
-              try { await reader.cancel(error); } catch {}
-              throw error;
-            }
           }
           const progress = streamOutcome.snapshot();
           firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
@@ -1902,8 +1882,7 @@ async function proxy(req, res, r, p, model, action, id, isFallback, cbProvider, 
         // Preserve reported usage from a trailing event, but don't fabricate
         // a blank delimiter from an empty buffer: a partial terminal event at
         // EOF was never dispatched to the client's SSE parser.
-        buffer += decoder.decode();
-        if (buffer.length) streamOutcome.observeLine(buffer);
+        lineDecoder.finish();
         streamOutcome.finish();
         const progress = streamOutcome.snapshot();
         firstByteMs = progress.firstByteAt === null ? null : progress.firstByteAt - started;
