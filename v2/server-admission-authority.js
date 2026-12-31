@@ -1,3 +1,4 @@
+import { V2_SQL } from "./database-statements.js";
 // Dormant server-only adapter. No environment access, live HTTP middleware,
 // provider call, or customer credential enrollment is installed here.
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -30,7 +31,7 @@ export function createServerAdmissionAuthority({enrollments,verifyInferenceBeare
     privateKeys.push({hash:Buffer.from(entry.credentialHash,"hex"),scope:entry.scope});
   }
   return Object.freeze({
-    async run({authorization,operationId,protocol,request,deadline,signal,sink}) {
+    async run({authorization,operationId,protocol,request,deadline,signal,sink,nativeContext}) {
       // Only concrete server context fields are read. Never spread HTTP body,
       // request headers or actor assertions into the trusted callback.
       if(typeof authorization!=="string"||!/^Bearer [\x21-\x7e]{16,512}$/.test(authorization))return authFailed;
@@ -46,10 +47,12 @@ export function createServerAdmissionAuthority({enrollments,verifyInferenceBeare
       if(verified!==true)return authFailed;
       if(!operation(operationId)||!protocols.has(protocol)||!Number.isSafeInteger(deadline)||deadline<=0||
           !request||Object.getPrototypeOf(request)!==Object.prototype||typeof sink?.commit!=="function")return invalid;
+      if(nativeContext!==undefined&&(!nativeContext||typeof nativeContext.model!=="string"||typeof nativeContext.fallbackAllowed!=="boolean"||
+        (protocol==="gemini-generate"?!["generateContent","streamGenerateContent"].includes(nativeContext.action):nativeContext.action!==null)))return invalid;
       // The trusted compiler validates the native payload, exact route
       // snapshot, capability declaration, quote and fallback policy. Scope
       // comes from the server, not model JSON.
-      try {return await runAuthorized({scope,operationId,protocol,request,deadline,signal,sink});}
+      try {return await runAuthorized({scope,operationId,protocol,request,deadline,signal,sink,...(nativeContext===undefined?{}:{nativeContext:Object.freeze({model:nativeContext.model,action:nativeContext.action,fallbackAllowed:nativeContext.fallbackAllowed})})});}
       catch{return unavailable;}
     },
   });
@@ -64,7 +67,7 @@ export function createDurableLogicalOperationFence(query) {
   return Object.freeze({async claim(scope,operationId,planDigest) {
     if(!hex(scope)||!operation(operationId)||!hex(planDigest))return "invalid";
     const operationHash=digest(JSON.stringify(["entry-v2-logical-operation",scope,operationId]));
-    const rows=await query("SELECT public.gw_v2_claim_logical_operation($1,$2,$3) AS result",[scope,operationHash,planDigest]);
+    const rows=await query(V2_SQL.logicalClaim,[scope,operationHash,planDigest]);
     if(!Array.isArray(rows)||rows.length!==1||!["claimed","duplicate","conflict","unenrolled","unresolved","invalid"].includes(rows[0]?.result))throw Error("logical_fence_unconfirmed");
     return rows[0].result;
   }});

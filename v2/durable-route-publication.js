@@ -1,3 +1,4 @@
+import { V2_SQL } from "./database-statements.js";
 // Staged trusted control-plane adapter. Not imported by production, no
 // secret reads, live admin endpoint, role grants or credential storage.
 import { createHmac } from "node:crypto";
@@ -48,7 +49,7 @@ export function createDurableRoutePublicationAuthority({authority,commitmentKeyI
         if(!result.ok)return result;
         if(!validWitnesses(result.routeWitnesses))return refuse("publication_unconfirmed");
         if(result.publicationRevision!==expectedPublicationRevision+1||result.bindingRevision<expectedBindingRevision||result.bindingRevision-expectedBindingRevision>1)return refuse("invalid_next_revision");
-        const rows=await query("SELECT public.gw_v2_publish_route_table($1,$2,$3,$4::bigint,$5::bigint,$6::bigint,$7::bigint,$8,$9::jsonb) AS result",[
+        const rows=await query(V2_SQL.publish,[
           authority,commitmentKeyId,keyCheck,String(expectedPublicationRevision),String(expectedBindingRevision),String(result.publicationRevision),String(result.bindingRevision),result.snapshotId,result.routeWitnesses,
         ]);
         if(!exactRows(rows)||!['published','invalid','unenrolled','stale','identity_conflict'].includes(rows[0]?.result))return refuse("publication_unconfirmed");
@@ -63,10 +64,7 @@ export function createDurableRoutePublicationAuthority({authority,commitmentKeyI
         const result=issuer.publish(input);
         if(!result.ok)return result;
         if(!validWitnesses(result.routeWitnesses))return refuse("publication_unconfirmed");
-        const rows=await query(`SELECT h.publication_revision::text AS "publicationRevision",h.binding_revision::text AS "bindingRevision",h.snapshot_id AS "snapshotId",h.commitment_key_id AS "commitmentKeyId",h.commitment_key_check AS "commitmentKeyCheck",
-          COALESCE((SELECT jsonb_agg(jsonb_build_object('routeId',w.route_id::text,'routeRevision',w.route_revision,'providerAccount',w.provider_account,'credentialGeneration',w.credential_generation,'transportGeneration',w.transport_generation,'bindingCommitment',w.binding_commitment,'transportCommitment',w.transport_commitment) ORDER BY w.route_id)
-          FROM public.gw_v2_publication_route_witnesses w WHERE w.authority=h.authority AND w.publication_revision=h.publication_revision),'[]'::jsonb) AS "routeWitnesses"
-          FROM public.gw_v2_publication_heads h WHERE h.authority=$1`,[authority]);
+        const rows=await query(V2_SQL.restore,[authority]);
         if(!exactRows(rows))return refuse("publication_unconfirmed");
         const row=rows[0];
         if(row.commitmentKeyId!==commitmentKeyId||row.commitmentKeyCheck!==keyCheck||row.publicationRevision!==String(result.publicationRevision)||row.bindingRevision!==String(result.bindingRevision)||row.snapshotId!==result.snapshotId||!validWitnesses(row.routeWitnesses)||witnessKey(row.routeWitnesses)!==witnessKey(result.routeWitnesses))return refuse("publication_mismatch");

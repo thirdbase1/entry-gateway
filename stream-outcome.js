@@ -4,7 +4,7 @@
 // is NOT a completion. Native protocols have distinct terminal/error events.
 export const MAX_SSE_EVENT_CHARS = 8 * 1024 * 1024;
 
-export function createStreamOutcome(protocol, now = Date.now, expectedCandidates = 1, onData = () => {}) {
+export function createStreamOutcome(protocol, now = Date.now, expectedCandidates = 1, onData = () => {}, onEvent = () => {}) {
   // The API permits multiple Chat choices and Gemini candidates. Track only
   // observed indexes (never allocate the client-requested count) and require
   // all of them to finish. A STOP for one is not proof all others finished.
@@ -36,14 +36,16 @@ export function createStreamOutcome(protocol, now = Date.now, expectedCandidates
   function observeData(data, dispatched = true) {
     data = data.trim();
     if (data === "[DONE]") {
+      onEvent({kind:"done",dispatched});
       // [DONE] is the Chat Completions contract, not an Anthropic Messages,
       // Responses or Gemini native terminal event.
       if (dispatched && protocol === "openai-chat") { doneMarker = true; updateCandidateTerminal(); }
       return;
     }
     let value;
-    try { value = JSON.parse(data); } catch { return; }
-    if (!value || typeof value !== "object") return;
+    try { value = JSON.parse(data); } catch { onEvent({kind:"malformed",dispatched});return; }
+    if (!value || typeof value !== "object") {onEvent({kind:"malformed",dispatched});return;}
+    onEvent(Array.isArray(value)?{kind:"malformed",dispatched}:{kind:"json",value,dispatched});
     // Parse the complete SSE event once, including legal multiline JSON, so
     // metering can retain all cumulative usage. EOF before the delimiter is
     // not an event the client's EventSource parser receives: preserve any

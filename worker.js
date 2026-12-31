@@ -11,8 +11,10 @@
 // the undici connection pool, top-level model discovery + its setInterval,
 // and app.listen/SIGTERM handling. This file owns the listen + export.
 import { httpServerHandler } from "cloudflare:node";
-import { waitUntil } from "cloudflare:workers";
-import app, { installCloudflareWaitUntil } from "./server.js";
+import { env, waitUntil } from "cloudflare:workers";
+import app, { installCloudflareWaitUntil, installCloudflareV2Bootstrap, installGatewayV2NativeRuntime } from "./server.js";
+import { createWorkerV2Bootstrap } from "./v2/worker-bootstrap.js";
+import { loadWorkerV2Authority } from "./v2/worker-authority-source.js";
 
 installCloudflareWaitUntil(waitUntil);
 
@@ -22,4 +24,10 @@ app.listen(PORT, () => {
   console.log(`Entry Gateway (Cloudflare Worker) listening on :${PORT}`);
 });
 
+const bootstrap = createWorkerV2Bootstrap({
+  bindings: env,
+  loadAuthority: loadWorkerV2Authority,
+  installRuntime: installGatewayV2NativeRuntime,
+});
+installCloudflareV2Bootstrap(bootstrap);
 export default httpServerHandler({ port: PORT });

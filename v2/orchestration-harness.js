@@ -29,7 +29,7 @@ export function createFixtureOperationFence() {
 
 // Route order and bindings are supplied by trusted synthetic fixtures, not
 // request parameters. No secret, provider URL, or real client is accepted.
-export function createOrchestrationHarness({ contracts, accountingStore, fence = createFixtureOperationFence(), now = Date.now }) {
+function createOrchestrator({ contracts, accountingStore, fence, now = Date.now, publicationId = null, nativeIntent = null }) {
   const adapters = new Map();
   for (const contract of contracts) {
     if (!token(contract.route) || !token(contract.providerAccount) || adapters.has(contract.route) || typeof contract.cleanupComplete !== "function" ||
@@ -44,8 +44,8 @@ export function createOrchestrationHarness({ contracts, accountingStore, fence =
     const routes = explicitRoutes.map(id=>adapters.get(id));
     if (routes.some(r=>!r || r.model!==model || r.protocol!==protocol)) return {status:"incompatible_route"};
     const boundRequest = snapshot(request);
-    const requestDigest = digest(boundRequest);
-    const planDigest = digest({model,protocol,mode,requestDigest,fallbackAllowed,routes:routes.map(({authority,route,revision,tariff,providerAccount})=>({authority,route,revision,tariff,providerAccount}))});
+    const requestDigest = publicationId ? digest([boundRequest,nativeIntent]) : digest(boundRequest);
+    const planDigest = digest({publicationId,nativeIntent,model,protocol,mode,requestDigest,fallbackAllowed,routes:routes.map(({authority,route,revision,tariff,providerAccount})=>({authority,route,revision,tariff,providerAccount}))});
     if (signal?.aborted || now() >= deadline) return {status:"unavailable"};
     let claim;
     try { claim = await fence.claim(scope,operationId,planDigest); } catch { return {status:"unknown_claim"}; }
@@ -117,4 +117,14 @@ export function createOrchestrationHarness({ contracts, accountingStore, fence =
     return {status:"all_routes_unavailable",committed,attempts};
   }
   return Object.freeze({run});
+}
+
+// Runtime callers must supply a durable logical fence and exact publication ID.
+// The fixture factory retains an explicitly synthetic in-memory default.
+export function createBoundedRouteOrchestrator(input) {
+  if(!token(input?.publicationId)||typeof input?.fence?.claim!=="function"||typeof input?.nativeIntent?.model!=="string"||typeof input?.nativeIntent?.protocol!=="string"||!(input.nativeIntent.action===null||["generateContent","streamGenerateContent"].includes(input.nativeIntent.action)))throw Error("unconfirmed_runtime_publication");
+  return createOrchestrator({...input,nativeIntent:Object.freeze({model:input.nativeIntent.model,protocol:input.nativeIntent.protocol,action:input.nativeIntent.action})});
+}
+export function createOrchestrationHarness({fence=createFixtureOperationFence(),...input}) {
+  return createOrchestrator({...input,fence});
 }

@@ -8,6 +8,7 @@ const config :Workerd.Config = (
         (name = "v2/ingress-ownership.js", esModule = embed "ingress-ownership.js"),
         (name = "v2/local-ingress-adapter.js", esModule = embed "local-ingress-adapter.js"),
         (name = "v2/native-response.js", esModule = embed "native-response.js"),
+        (name = "v2/sse-settlement-fence.js", esModule = embed "sse-settlement-fence.js"),
         (name = "stream-outcome.js", esModule = embed "../stream-outcome.js"),
         (name = "sse-line-decoder.js", esModule = embed "../sse-line-decoder.js"),
         (name = "nonstream-outcome.js", esModule = embed "../nonstream-outcome.js"),

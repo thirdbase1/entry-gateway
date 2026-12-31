@@ -44,7 +44,8 @@ import {
 } from "./route-evidence.js";
 
 
-// Explicit local fixture import only. No runtime environment flag can switch production.
+// Explicit legacy local fixture import only. Staged native runtime requires
+// its separate opt-in flag and trusted server bootstrap below.
 const LOCAL_V2_REGISTRY = process.env.NODE_ENV === "test" && typeof import.meta.url === "string" && import.meta.url.endsWith("?entry-gateway-v2-registry");
 const createRouteRegistry = LOCAL_V2_REGISTRY ? (await import("./v2/route-registry.js")).createRouteRegistry : null;
 const forwardNativeResponse = LOCAL_V2_REGISTRY ? (await import("./v2/native-response.js")).forwardNativeResponse : null;
@@ -134,6 +135,16 @@ app.use((req, res, next) => {
 // text/* as string, 25mb cap, 400 on malformed JSON). Node keeps express.json.
 const WORKERS_BODY_LIMIT = 25 * 1024 * 1024;
 const IMAGE_BODY_LIMIT = 32 * 1024;
+const V2_NATIVE_BODY_LIMIT = 256 * 1024;
+let workerV2Bootstrap = null;
+const v2RuntimeEnabled = () => process.env.GATEWAY_V2_RUNTIME_ENABLED === "1" || workerV2Bootstrap?.enabled() === true;
+// The Worker installs only a trusted hook, never performs startup outside
+// the authenticated native route. Node's explicit installation is unchanged.
+export function installCloudflareV2Bootstrap(bootstrap) {
+  if(!IS_WORKERS||workerV2Bootstrap||typeof bootstrap?.enabled!=="function"||typeof bootstrap?.ensure!=="function")throw Error("invalid_worker_v2_bootstrap");
+  workerV2Bootstrap=bootstrap;
+}
+const v2NativePath = req => v2RuntimeEnabled() && req.method === "POST" && /^(?:\/v1\/(?:chat\/completions|responses|messages)|\/v1beta\/models\/[^/]+)\/?$/i.test(String(req.path || ""));
 const isImagePath = req => ["/v1/images/generations", "/v1/images/operation-status"].includes(String(req.path || "").replace(/\/+$/, "").toLowerCase());
 const isDecisionPath = req => ["/v1/systemone", "/v1/decision-models"].includes(String(req.path || "").replace(/\/+$/, "").toLowerCase());
 function workersBodyParser() {
@@ -143,7 +154,7 @@ function workersBodyParser() {
     const isJson = ct.includes("json") || ct === "";
     const isText = ct.startsWith("text/");
     const chunks = [];
-    const bodyLimit = isDecisionPath(req) ? DECISION_BODY_LIMIT : isImagePath(req) ? IMAGE_BODY_LIMIT : WORKERS_BODY_LIMIT;
+    const bodyLimit = v2NativePath(req) ? V2_NATIVE_BODY_LIMIT : isDecisionPath(req) ? DECISION_BODY_LIMIT : isImagePath(req) ? IMAGE_BODY_LIMIT : WORKERS_BODY_LIMIT;
     let size = 0;
     let done = false;
     const fail = (err) => { if (done) return; done = true; err.status = err.status || 400; next(err); };
@@ -186,16 +197,18 @@ if (IS_WORKERS) {
   app.use(workersBodyParser());
 } else {
   const normalJson = express.json({ limit: "25mb" });
+  const v2Json = express.json({ limit: V2_NATIVE_BODY_LIMIT, inflate: false });
   const imageJson = express.json({ limit: IMAGE_BODY_LIMIT });
   const decisionJson = express.json({ limit: DECISION_BODY_LIMIT });
-  app.use((req, res, next) => (isDecisionPath(req) ? decisionJson : isImagePath(req) ? imageJson : normalJson)(req, res, next));
+  app.use((req, res, next) => (v2NativePath(req) ? v2Json : isDecisionPath(req) ? decisionJson : isImagePath(req) ? imageJson : normalJson)(req, res, next));
   // Accept direct natural-language prompts as well as JSON. JSON clients keep
   // the existing OpenAI/Anthropic/Gemini shapes; text/plain is normalized in
   // handle() after the protocol and requested model are known.
   const normalText = express.text({ type: ["text/plain", "text/*"], limit: "25mb" });
+  const v2Text = express.text({ type: ["text/plain", "text/*"], limit: V2_NATIVE_BODY_LIMIT, inflate: false });
   const imageText = express.text({ type: ["text/plain", "text/*"], limit: IMAGE_BODY_LIMIT });
   const decisionText = express.text({ type: ["text/plain", "text/*"], limit: DECISION_BODY_LIMIT });
-  app.use((req, res, next) => (isDecisionPath(req) ? decisionText : isImagePath(req) ? imageText : normalText)(req, res, next));
+  app.use((req, res, next) => (v2NativePath(req) ? v2Text : isDecisionPath(req) ? decisionText : isImagePath(req) ? imageText : normalText)(req, res, next));
 }
 
 // CORS: the settings/gateway dashboard on entry-agents.vercel.app calls
@@ -729,6 +742,7 @@ const concurrencyGuard = (req, res, next) => {
 // gateway parse and measure a body it will reject anyway, and the route is
 // only knowable once the model has been resolved.
 const bodySizeGuard = (req, res, next) => {
+  if(v2NativePath(req))return next(); // strict v2 catalog and bounded ingress own this branch
   const p = protocol(req.path);
   const model = modelFor(req, p);
   if (!model) return next(); // no model -> handle()'s own 400/404 path
@@ -2658,10 +2672,51 @@ app.post("/v1/systemone", auth, concurrencyGuard, spendLimitGuard, createDecisio
     defer(scheduleWindowFlush());
   },
 }));
-app.post("/v1/chat/completions", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
-app.post("/v1/responses", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
-app.post("/v1/messages", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
-app.post("/v1beta/models/:modelAction", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, handle);
+// Staged v2 bootstrap. An explicit feature flag alone cannot authorize
+// inference: without a successfully installed trusted runtime, fail closed.
+// The default Worker entry/config remains unchanged and v1 is untouched.
+let stagedNativeHandler = null, stagedNativeInstalling=false;
+export async function installGatewayV2NativeRuntime(config) {
+  if (!v2RuntimeEnabled()) return false;
+  if (stagedNativeHandler||stagedNativeInstalling) throw Error("v2_runtime_already_installed");
+  if(!upstreamHostAllowlist().size)throw Error("v2_runtime_requires_upstream_allowlist");
+  stagedNativeInstalling=true;
+  try {
+  const {createV2NativeRuntime}=await import("./v2/native-runtime.js");
+  const {createV2NativeHttpHandler}=await import("./v2/native-http.js");
+  const runtime=createV2NativeRuntime({...config,enabled:true,
+    verifyInferenceBearer:async supplied=>inHashSet(keyHashes(),supplied),
+    allowUpstream:url=>isHttpUpstream(url)&&upstreamHostAllowed(url),readUsage:usageOf,mergeUsage});
+  stagedNativeHandler=createV2NativeHttpHandler({runtime,deadlineAt:gatewayDeadlineAt,
+    resolveNativeContext:req=>{
+      if(req.params?.modelAction!==undefined){
+        const raw=req.params.modelAction,idx=raw.lastIndexOf(":");
+        return {protocol:"gemini-generate",model:idx<0?"":raw.slice(0,idx),action:idx<0?null:raw.slice(idx+1)};
+      }
+      const p=protocol(req.path);return {protocol:p,model:modelFor(req,p),action:null};
+    }});
+  return true;
+  } finally {stagedNativeInstalling=false;}
+}
+const routeNative=async(req,res,next)=>{
+  if(!v2RuntimeEnabled())return handle(req,res,next);
+  const refused=()=>res.status(503).json({error:{type:"ServiceUnavailableError",message:"No verified native route is available."}});
+  // Runs only after the existing auth, concurrency, spend and body guards.
+  // Never initialize trusted authorities or read dedicated bindings for an
+  // unauthenticated request. Check the hook's state even if a late/uncertain
+  // installer created a handler; ambiguous installation cannot reopen it.
+  if(workerV2Bootstrap){
+    try{if(req.aborted||res.destroyed)return;if(await workerV2Bootstrap.ensure({waitUntil:cloudflareWaitUntil})!=="installed")return res.destroyed?undefined:refused();}
+    catch{return res.destroyed?undefined:refused();}
+  }
+  if(req.aborted||res.destroyed)return;
+  if(!stagedNativeHandler)return refused();
+  return stagedNativeHandler(req,res,next);
+};
+app.post("/v1/chat/completions", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, routeNative);
+app.post("/v1/responses", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, routeNative);
+app.post("/v1/messages", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, routeNative);
+app.post("/v1beta/models/:modelAction", auth, concurrencyGuard, spendLimitGuard, bodySizeGuard, routeNative);
 
 app.get("/v1/debug/routes", metricsAuth, (_req, res) => {
   res.json({

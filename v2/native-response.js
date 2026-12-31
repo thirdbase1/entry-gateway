@@ -1,6 +1,7 @@
 import { createStreamOutcome, MAX_SSE_EVENT_CHARS } from "../stream-outcome.js";
 import { createSseLineDecoder } from "../sse-line-decoder.js";
 import { nonstreamFailure } from "../nonstream-outcome.js";
+import { createSseWireFramer, retainSseEvent } from "./sse-settlement-fence.js";
 import { waitForResponseDrain } from "../upstream-abort.js";
 
 export const MAX_NATIVE_JSON_RESPONSE_BYTES = 32 * 1024 * 1024;
@@ -66,7 +67,7 @@ async function readBoundedText(response, abort, maxBytes, cleanupTracker) {
 export async function forwardNativeResponse({
   response, protocol, action, outgoingBody, sink, abort,
   onNonstreamValue, onStreamValue, onStreamStart, onOutcome, onProgress,
-  now = Date.now, maxNonstreamBytes = MAX_NATIVE_JSON_RESPONSE_BYTES, maxSseEventChars = MAX_SSE_EVENT_CHARS, maxStreamBytes = Infinity, cleanup: cleanupTracker,
+  now = Date.now, maxNonstreamBytes = MAX_NATIVE_JSON_RESPONSE_BYTES, maxSseEventChars = MAX_SSE_EVENT_CHARS, maxStreamBytes = Infinity, cleanup: cleanupTracker, terminalFence,
 }) {
   const contentType = (response.headers.get("content-type") || "").toLowerCase();
   const expectsSse = protocol === "gemini-generate" ? action === "streamGenerateContent" : outgoingBody.stream === true;
@@ -92,10 +93,12 @@ export async function forwardNativeResponse({
 
   onStreamStart();
   const expectedCandidates = protocol === "gemini-generate" ? outgoingBody.generationConfig?.candidateCount : outgoingBody.n;
-  const outcome = createStreamOutcome(protocol, now, expectedCandidates, onStreamValue);
+  let observedEvent=null,retaining=false;
+  const outcome = createStreamOutcome(protocol, now, expectedCandidates, onStreamValue,event=>{observedEvent=event;});
   onOutcome(outcome);
   const reader = response.body.getReader();
   const lineDecoder = createSseLineDecoder(line => outcome.observeLine(line), maxSseEventChars);
+  const wireFramer=terminalFence?createSseWireFramer(maxStreamBytes):null;
   let streamBytes=0;
   try {
     for (;;) {
@@ -105,15 +108,30 @@ export async function forwardNativeResponse({
       streamBytes += value.byteLength;
       if(streamBytes>maxStreamBytes)throw failure("upstream_stream_body_too_large");
       outcome.observeBytes();
-      lineDecoder.push(value);
-      const progress = outcome.snapshot();
-      onProgress(progress);
-      const terminalFailure = response.ok && progress.doneMarker ? outcome.failure() : null;
-      if (terminalFailure) throw failure(terminalFailure);
-      checkAbort(abort);
-      if (!sink.write(value)) await waitForResponseDrain(sink, abort.signal);
+      if(wireFramer){
+        for(const frame of wireFramer.push(value)){
+          observedEvent=null;
+          lineDecoder.push(frame.bytes);
+          const progress=outcome.snapshot();onProgress(progress);
+          const terminalFailure=response.ok&&progress.doneMarker?outcome.failure():null;
+          if(terminalFailure)throw failure(terminalFailure);
+          retaining=retainSseEvent(protocol,observedEvent,progress,frame.text)||retaining;
+          checkAbort(abort);
+          if(retaining)terminalFence.hold(frame.bytes);
+          else if(!sink.write(frame.bytes))await waitForResponseDrain(sink,abort.signal);
+        }
+      }else{
+        lineDecoder.push(value);
+        const progress = outcome.snapshot();
+        onProgress(progress);
+        const terminalFailure = response.ok && progress.doneMarker ? outcome.failure() : null;
+        if (terminalFailure) throw failure(terminalFailure);
+        checkAbort(abort);
+        if (!sink.write(value)) await waitForResponseDrain(sink, abort.signal);
+      }
     }
     checkAbort(abort);
+    wireFramer?.finish();
     lineDecoder.finish();
     outcome.finish();
     onProgress(outcome.snapshot());
