@@ -73,10 +73,12 @@ export function createOperatorOwnedWorkerAuthoritySource({bindings,contractFacto
       const enrollments=array(config.enrollments,256),seenKeys=new Set();
       if(!enrollments.length)throw unavailable();
       for(const row of enrollments){exact(row,["credentialHash","scope"]);if(!token(row.credentialHash)||!token(row.scope)||seenKeys.has(row.credentialHash))throw unavailable();seenKeys.add(row.credentialHash);}
-      const routes=array(config.routes,MAX_ROUTES),registry=new Map(),privateRoutes=new Map(),refs=new Map(),accountGenerations=new Map();
+      const scopes=new Set(enrollments.map(row=>row.scope));if(scopes.size!==1)throw unavailable();
+      const routes=array(config.routes,MAX_ROUTES),registry=new Map(),privateRoutes=new Map(),refs=new Map(),accountGenerations=new Map(),accounts=new Set();
       if(!routes.length)throw unavailable();
       for(const raw of array(config.bindings,MAX_ROUTES)){
         exact(raw,bindingFields);if(!label(raw.bindingId)||registry.has(raw.bindingId)||!identityFields.every(k=>token(raw[k])))throw unavailable();
+        accounts.add(raw.providerAccount);
         const nativeRoutes=new Map();
         for(const native of array(raw.nativeRoutes,MAX_ROUTES)){
           if(!plain(native)||!uuid(native.routeId)||privateRoutes.has(native.routeId)||!ref(native.upstreamApiKeyEnv)||native.upstreamApiKeyEnv!=="GATEWAY_V2_PROVIDER_SECRET_"+raw.credentialGeneration.toUpperCase()||!integer(native.revision,1,Number.MAX_SAFE_INTEGER))throw unavailable();
@@ -88,6 +90,7 @@ export function createOperatorOwnedWorkerAuthoritySource({bindings,contractFacto
         const {bindingId,nativeRoutes:_raw,...binding}=raw;
         registry.set(bindingId,{...binding,nativeRoutes});
       }
+      if(accounts.size!==1)throw unavailable();
       const aliasesByModel=new Map();
       for(const row of array(config.aliases,MAX_ROUTES)){exact(row,["modelId","aliases"]);if(typeof row.modelId!=="string"||aliasesByModel.has(row.modelId))throw unavailable();aliasesByModel.set(row.modelId,array(row.aliases,64));}
       if(privateRoutes.size!==routes.length||routes.some(r=>!privateRoutes.has(r.routeId)))throw unavailable();
@@ -124,7 +127,7 @@ export function createOperatorOwnedWorkerAuthoritySource({bindings,contractFacto
         if(!spec||!spec.draft.enabled||identity.snapshotId!==table.snapshotId||identity.routeRevision!==spec.route.native.revision||identity.modelId!==spec.draft.modelId||identity.protocol!==spec.route.native.protocol||identity.adapterId!==spec.route.native.v2Capabilities.adapterId||!identityFields.every(k=>identity[k]===spec.route.binding[k]))throw unavailable();
         return spec;
       }
-      return Object.freeze({authorityId,commitmentKeyId,enrollments:Object.freeze(clone(enrollments).map(row=>Object.freeze(row))),loadPublishedInput:async()=>clone(input),requestBounds,
+      return Object.freeze({authorityId,commitmentKeyId,cohort:Object.freeze({scope:[...scopes][0],providerAccount:[...accounts][0]}),enrollments:Object.freeze(clone(enrollments).map(row=>Object.freeze(row))),loadPublishedInput:async()=>clone(input),requestBounds,
         async resolveContract(identity){const spec=resolve(identity);return spec.factory.create({identity,profile:clone(spec.profile)});},
         async resolveCredential({credentialRef,identity,expectedKeyId}){
           const spec=resolve(identity);

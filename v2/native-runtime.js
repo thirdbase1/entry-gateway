@@ -129,7 +129,7 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
       const local=claimProviderHealthAttempt(health.get(r.id.healthKey),now(),policy);
       if(local.kind!=="claimed")return "health_unavailable";
       health.set(r.id.healthKey,local.state);r.lease=local.lease;
-      const status=r.conifer?await durable.claimProviderBound({...x,expectedKeyId:r.enrolled.expectedKeyId,nativeModel:r.enrolled.nativeModel}):await durable.claim(x);
+      const status=r.conifer?await durable.claimReconcilableProviderBound({...x,expectedKeyId:r.enrolled.expectedKeyId,nativeModel:r.enrolled.nativeModel,credentialGeneration:r.id.credentialGeneration,transportGeneration:r.id.transportGeneration}):await durable.claim(x);
       if(["provider_availability","provider_budget"].includes(status)){
         r.candidate.budgetAuthorized=false;
         health.set(r.id.healthKey,settleProviderHealthAttempt(health.get(r.id.healthKey),r.lease,{kind:"local_excluded",attemptReleased:true},now(),policy));
@@ -148,11 +148,11 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
     },async grantDispatch(x){
       const r=attemptRoutes.get(x.attempt);
       if(!r)return "not_reserved";
-      return r.conifer?durable.grantProviderBound(x):durable.grantDispatch(x);
+      return r.conifer?durable.grantReconcilableProviderBound({...x,credentialGeneration:r.id.credentialGeneration,transportGeneration:r.id.transportGeneration}):durable.grantDispatch(x);
     },async settle(x){
       const r=attemptRoutes.get(x.attempt);
       if(!r)return "unresolved";
-      const status=r.conifer?await durable.settleProviderBound({...x,providerAccount:r.id.providerAccount,
+      const status=r.conifer?await durable.settleReconcilableProviderBound({...x,providerAccount:r.id.providerAccount,credentialGeneration:r.id.credentialGeneration,transportGeneration:r.id.transportGeneration,
         expectedKeyId:r.enrolled.expectedKeyId,providerRequestId:r.boundRequestId,nativeModel:r.enrolled.nativeModel,route:r.id.route,revision:r.id.revision,tariff:r.id.tariff,requestDigest:r.claimQuote?.requestDigest}):await durable.settle(x);
       if(status==="settled")r.settled=x.state;
       return status;
@@ -225,7 +225,7 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
           let acknowledged;
           try {
             if(typeof requestId!=="string"||!/^req_[A-Z0-9]{26}$/.test(requestId))throw Error("conifer_binding_missing");
-            acknowledged=await durable.bindProviderRequest({...providerContext,authority:"conifer",providerAccount:r.id.providerAccount,
+            acknowledged=await durable.bindReconcilableProviderRequest({...providerContext,authority:"conifer",providerAccount:r.id.providerAccount,credentialGeneration:r.id.credentialGeneration,transportGeneration:r.id.transportGeneration,
               expectedKeyId:r.enrolled.expectedKeyId,providerRequestId:requestId});
             if(acknowledged!=="bound")throw Error("conifer_binding_unconfirmed");
             r.boundRequestId=requestId;
@@ -262,7 +262,7 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
       verify:async(raw,ctx)=>{
         if(!r.conifer)return bounded(()=>r.enrolled.verifyReceipt(raw,{...ctx,identity:r.id}),{tracker:r.cleanup});
         if(!raw||raw.boundRequestId!==r.boundRequestId)return null;
-        const durableBinding=await durable.lookupProviderRequest(ctx);
+        const durableBinding=await durable.lookupReconcilableProviderRequest({...ctx,credentialGeneration:r.id.credentialGeneration,transportGeneration:r.id.transportGeneration});
         if(!durableBinding||durableBinding.provider_request_id!==r.boundRequestId||
           durableBinding.expected_key_id!==r.enrolled.expectedKeyId||durableBinding.provider_account!==r.id.providerAccount||
           durableBinding.authority!=="conifer")return null;

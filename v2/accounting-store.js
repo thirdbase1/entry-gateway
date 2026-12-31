@@ -22,6 +22,25 @@ export function createAccountingStore(query) {
     settle: ({scope,operationHash,attempt,quoteDigest,receiptHash,providerNano,chargeNano,state}) =>
       one(V2_SQL.settle,
         [scope,operationHash,attempt,quoteDigest,receiptHash,providerNano,chargeNano,state]),
+    claimReconcilableProviderBound: ({scope,operationHash,attempt,quoteDigest,quote:q,expectedKeyId,nativeModel,credentialGeneration,transportGeneration}) =>
+      one(V2_SQL.claimReconcilableProviderBound,
+        [scope,operationHash,attempt,quoteDigest,q.authority,q.route,q.revision,q.tariff,q.requestDigest,q.mode,q.maxProviderNano,q.maxChargeNano,q.providerAccount,expectedKeyId,nativeModel,credentialGeneration,transportGeneration]),
+    grantReconcilableProviderBound: ({scope,operationHash,attempt,quoteDigest,credentialGeneration,transportGeneration}) =>
+      one(V2_SQL.grantReconcilableProviderBound,[scope,operationHash,attempt,quoteDigest,credentialGeneration,transportGeneration]),
+    bindReconcilableProviderRequest: ({scope,operationHash,attempt,quoteDigest,authority,providerAccount,expectedKeyId,providerRequestId,credentialGeneration,transportGeneration}) =>
+      one(V2_SQL.bindReconcilableProviderRequest,[scope,operationHash,attempt,quoteDigest,authority,providerAccount,expectedKeyId,providerRequestId,credentialGeneration,transportGeneration]),
+    async lookupReconcilableProviderRequest({scope,operationHash,attempt,quoteDigest,credentialGeneration,transportGeneration}) {
+      const rows=await query(V2_SQL.lookupReconcilableProviderRequest,[scope,operationHash,attempt,quoteDigest,credentialGeneration,transportGeneration]);
+      if(!Array.isArray(rows)||rows.length>1)throw Error("accounting_unconfirmed");
+      return rows[0]??null;
+    },
+    settleReconcilableProviderBound: ({scope,operationHash,attempt,quoteDigest,providerAccount,expectedKeyId,providerRequestId,nativeModel,receiptHash,providerNano,chargeNano,state,route,revision,tariff,requestDigest,credentialGeneration,transportGeneration}) =>
+      one(V2_SQL.settleReconcilableProviderBound,[scope,operationHash,attempt,quoteDigest,"conifer",providerAccount,expectedKeyId,providerRequestId,nativeModel,receiptHash,providerNano,chargeNano,state,route,revision,tariff,requestDigest,credentialGeneration,transportGeneration]),
+    async lookupConiferReconciliation({scope,operationHash,attempt,quoteDigest}) {
+      const rows=await query(V2_SQL.lookupConiferReconciliation,[scope,operationHash,attempt,quoteDigest]);
+      if(!Array.isArray(rows)||rows.length>1)throw Error("accounting_unconfirmed");
+      return rows[0]??null;
+    },
     claimProviderBound: ({scope,operationHash,attempt,quoteDigest,quote:q,expectedKeyId,nativeModel}) =>
       one(V2_SQL.claimProviderBound,
         [scope,operationHash,attempt,quoteDigest,q.authority,q.route,q.revision,q.tariff,q.requestDigest,q.mode,q.maxProviderNano,q.maxChargeNano,q.providerAccount,expectedKeyId,nativeModel]),

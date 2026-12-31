@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createWorkerV2Bootstrap } from "./worker-bootstrap.js";
+import { createV2DatabaseExecutorFromBindings } from "./database-executor.js";
 import { cleanupTracker } from "./local-ingress-adapter.js";
 const hex=c=>c.repeat(64);
-const bindings={GATEWAY_V2_RUNTIME_ENABLED:"1",GATEWAY_V2_DATABASE_ENABLED:"1",GATEWAY_V2_DATABASE_URL:"postgresql://fixture:fixture@fixture.neon.tech/fixture",GATEWAY_V2_PUBLICATION_AUTHORITY_ID:hex("a"),GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_ID:hex("b"),GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_HEX:hex("c")};
+const bindings={GATEWAY_V2_RUNTIME_ENABLED:"1",GATEWAY_V2_DATABASE_ENABLED:"1",GATEWAY_V2_DATABASE_ROLE_MODE:"isolated-conifer-runtime-v1",GATEWAY_V2_DATABASE_URL:"postgresql://gw_v2_runtime:fixture@fixture.neon.tech/fixture",GATEWAY_V2_PUBLICATION_AUTHORITY_ID:hex("a"),GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_ID:hex("b"),GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_HEX:hex("c")};
 const identity={route:hex("0"),revision:hex("1"),tariff:hex("2"),providerAccount:hex("3"),credentialGeneration:hex("4"),transportGeneration:hex("5"),adapterId:"native-openai-chat-v1",protocol:"openai-chat"};
-const source=()=>({authorityId:hex("a"),commitmentKeyId:hex("b"),enrollments:[{credentialHash:hex("d"),scope:hex("e")}],loadPublishedInput:async()=>({}),requestBounds:()=>({inputTokenUpperBound:1,maxOutputTokens:1}),resolveContract:async id=>({...Object.fromEntries(Object.keys(identity).map(k=>[k,id[k]])),authority:"fixture",quotePrepared(){},extractReceipt(){},verifyReceipt(){}}),resolveCredential:async ({identity:id})=>({providerAccount:id.providerAccount,credentialGeneration:id.credentialGeneration,transportGeneration:id.transportGeneration,credential:"synthetic-only-key"})});
-const make=(over={})=>createWorkerV2Bootstrap({bindings,loadAuthority:async()=>source(),installRuntime:async()=>true,...over});
+const source=()=>({authorityId:hex("a"),commitmentKeyId:hex("b"),cohort:{scope:hex("e"),providerAccount:identity.providerAccount},enrollments:[{credentialHash:hex("d"),scope:hex("e")}],loadPublishedInput:async()=>({}),requestBounds:()=>({inputTokenUpperBound:1,maxOutputTokens:1}),resolveContract:async id=>({...Object.fromEntries(Object.keys(identity).map(k=>[k,id[k]])),authority:"fixture",quotePrepared(){},extractReceipt(){},verifyReceipt(){}}),resolveCredential:async ({identity:id})=>({providerAccount:id.providerAccount,credentialGeneration:id.credentialGeneration,transportGeneration:id.transportGeneration,credential:"synthetic-only-key"})});
+const make=(over={})=>createWorkerV2Bootstrap({bindings,createDatabase:bindings=>({...createV2DatabaseExecutorFromBindings(bindings),cohort:async()=>({scope:hex("e"),providerAccount:identity.providerAccount,authority:hex("a")})}),loadAuthority:async()=>source(),installRuntime:async()=>true,...over});
 const tick=()=>new Promise(r=>setTimeout(r,10));
 test("disabled legacy path and missing trusted authority never read a secret or enter native bridge",async()=>{
  let secretReads=0,installCalls=0;
@@ -29,7 +30,7 @@ test("only explicit dedicated configuration and exact trusted authority enable o
 });
 test("missing, mismatched, malformed or unexpected authority data stays uninstalled",async()=>{
  let installs=0;
- const cases=[{bindings:{...bindings,GATEWAY_V2_DATABASE_ENABLED:"0"}},{bindings:{...bindings,GATEWAY_V2_DATABASE_URL:undefined}},{bindings:{...bindings,GATEWAY_METRICS_DATABASE_URL:bindings.GATEWAY_V2_DATABASE_URL}},{bindings:{...bindings,GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_HEX:"bad"}},{loadAuthority:async()=>({...source(),authorityId:hex("f")})},{loadAuthority:async()=>({...source(),commitmentKeyId:hex("f")})},{loadAuthority:async()=>({...source(),resolveContract:null})},{loadAuthority:async()=>({...source(),enrollments:[]})},{loadAuthority:async()=>({...source(),query:()=>{}})}];
+ const cases=[{bindings:{...bindings,GATEWAY_V2_DATABASE_ENABLED:"0"}},{bindings:{...bindings,GATEWAY_V2_DATABASE_URL:undefined}},{bindings:{...bindings,GATEWAY_METRICS_DATABASE_URL:bindings.GATEWAY_V2_DATABASE_URL}},{bindings:{...bindings,GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_HEX:"bad"}},{loadAuthority:async()=>({...source(),authorityId:hex("f")})},{loadAuthority:async()=>({...source(),commitmentKeyId:hex("f")})},{loadAuthority:async()=>({...source(),resolveContract:null})},{loadAuthority:async()=>({...source(),enrollments:[]})},{loadAuthority:async()=>({...source(),cohort:{scope:hex("f"),providerAccount:identity.providerAccount}})},{loadAuthority:async()=>({...source(),cohort:{scope:hex("e"),providerAccount:hex("f")}})},{loadAuthority:async()=>({...source(),enrollments:[...source().enrollments,{credentialHash:hex("f"),scope:hex("0")}]})},{loadAuthority:async()=>({...source(),query:()=>{}})}];
  for(const over of cases){const b=make({...over,installRuntime:async()=>{installs++;return true;}});assert.equal(await b.ensure(),"unavailable");assert.equal(await b.ensure(),"unavailable");}assert.equal(installs,0);
 });
 test("concurrent request never awaits another invocation's startup and late install cannot reopen wrapper",async()=>{
@@ -51,4 +52,14 @@ test("ignored startup cancellation remains request-owned until actual completion
   assert.equal(await b.ensure({cleanup:cleanupTracker()}),"unavailable");
   finishInstall(true);await tracker.wait();assert.equal(tracker.pending(),0);
   assert.equal(await b.ensure(),"unavailable");
+});
+
+test("database cohort mismatch refuses initialization before commitment or provider secrets",async()=>{
+ for(const cohort of [{scope:hex("0"),providerAccount:identity.providerAccount,authority:hex("a")},{scope:hex("e"),providerAccount:hex("0"),authority:hex("a")},{scope:hex("e"),providerAccount:identity.providerAccount,authority:hex("0")}]){
+  let keyReads=0,providerReads=0,installs=0;
+  const b=make({bindings:{...bindings,get GATEWAY_V2_PUBLICATION_COMMITMENT_KEY_HEX(){keyReads++;return hex("c");}},createDatabase:()=>({query:async()=>[],cohort:async()=>cohort}),loadAuthority:async()=>({...source(),resolveCredential:async()=>{providerReads++;throw Error("must not read");}}),installRuntime:async()=>{installs++;return true;}});
+  assert.equal(await b.ensure(),"unavailable");assert.equal(keyReads,0);assert.equal(providerReads,0);assert.equal(installs,0);
+ }
+ const sameScope=make({loadAuthority:async()=>({...source(),enrollments:[...source().enrollments,{credentialHash:hex("0"),scope:hex("e")}]})});
+ assert.equal(await sameScope.ensure(),"installed");
 });

@@ -5,7 +5,8 @@ import { env,waitUntil } from "cloudflare:workers";
 import { neonConfig } from "@neondatabase/serverless";
 import app,{installCloudflareWaitUntil,installCloudflareV2Bootstrap,installGatewayV2NativeRuntime} from "../server.js";
 import { createWorkerV2Bootstrap } from "./worker-bootstrap.js";
-import { loadFixtureAuthority } from "./worker-bootstrap-runtime-fixture-data.js";
+import { createV2FixtureDatabaseExecutor } from "./database-executor.js";
+import { loadFixtureAuthority,scope,account,authorityId } from "./worker-bootstrap-runtime-fixture-data.js";
 neonConfig.fetchEndpoint="https://fixture-db.invalid/sql";
 installCloudflareWaitUntil(waitUntil);
 let loaderCalls=0,secretReads=0;
@@ -23,7 +24,7 @@ const loader=async input=>{
   }
   return source;
 };
-const bootstrap=createWorkerV2Bootstrap({bindings:trackedBindings,installRuntime:installGatewayV2NativeRuntime,loadAuthority:env.FIXTURE_TRUSTED_SOURCE==="1"?loader:null});
+const bootstrap=createWorkerV2Bootstrap({bindings:trackedBindings,createDatabase:bindings=>({...createV2FixtureDatabaseExecutor({enabled:true,connectionString:bindings.GATEWAY_V2_DATABASE_URL}),cohort:async()=>({scope,providerAccount:account,authority:authorityId})}),installRuntime:installGatewayV2NativeRuntime,loadAuthority:env.FIXTURE_TRUSTED_SOURCE==="1"?loader:null});
 installCloudflareV2Bootstrap(bootstrap);
 const bridge=httpServerHandler({port:8787});
 // Fixture-only observation, never added to the production HTTP surface.

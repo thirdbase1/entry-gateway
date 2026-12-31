@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {neonConfig} from "@neondatabase/serverless";
 import {V2_SQL} from "./database-statements.js";
-import {createV2DatabaseExecutorFromBindings} from "./database-executor.js";
+import {createV2FixtureDatabaseExecutor} from "./database-executor.js";
 export async function createNativeHttpNeonFixture(sql,{queryTimeoutMs=3000}={}) {
  const fakeUrl="postgresql://fixture:fixture@fixture.neon.tech/fixture";
  const priorEndpoint=neonConfig.fetchEndpoint,priorFetch=neonConfig.fetchFunction;
@@ -33,7 +33,7 @@ export async function createNativeHttpNeonFixture(sql,{queryTimeoutMs=3000}={}) 
   }
   return fetch(url,opts);
  };
- const db=createV2DatabaseExecutorFromBindings({GATEWAY_V2_DATABASE_ENABLED:"1",GATEWAY_V2_DATABASE_URL:fakeUrl,GATEWAY_V2_DATABASE_MAX_INFLIGHT:"4",GATEWAY_V2_DATABASE_QUERY_TIMEOUT_MS:String(queryTimeoutMs)});
+ const db=createV2FixtureDatabaseExecutor({enabled:true,connectionString:fakeUrl,maxInflight:4,timeoutMs:queryTimeoutMs});
  return {query:db.query,calls:()=>calls,holdNext(){
    if(heldFetch)throw Error("fixture already holds a fetch");
    let arrive,release;
