@@ -31,7 +31,7 @@ export function createServerAdmissionAuthority({enrollments,verifyInferenceBeare
     privateKeys.push({hash:Buffer.from(entry.credentialHash,"hex"),scope:entry.scope});
   }
   return Object.freeze({
-    async run({authorization,operationId,protocol,request,deadline,signal,sink,nativeContext}) {
+    async run({authorization,operationId,protocol,request,deadline,signal,sink,nativeContext,cleanup}) {
       // Only concrete server context fields are read. Never spread HTTP body,
       // request headers or actor assertions into the trusted callback.
       if(typeof authorization!=="string"||!/^Bearer [\x21-\x7e]{16,512}$/.test(authorization))return authFailed;
@@ -43,7 +43,7 @@ export function createServerAdmissionAuthority({enrollments,verifyInferenceBeare
       // a budget never elevates a metrics or administrator credential.
       if(scope===undefined)return authFailed;
       let verified;
-      try {verified=await verifyInferenceBearer(token);}catch{return unavailable;}
+      try {verified=await verifyInferenceBearer(token,cleanup);}catch{return unavailable;}
       if(verified!==true)return authFailed;
       if(!operation(operationId)||!protocols.has(protocol)||!Number.isSafeInteger(deadline)||deadline<=0||
           !request||Object.getPrototypeOf(request)!==Object.prototype||typeof sink?.commit!=="function")return invalid;
@@ -52,7 +52,7 @@ export function createServerAdmissionAuthority({enrollments,verifyInferenceBeare
       // The trusted compiler validates the native payload, exact route
       // snapshot, capability declaration, quote and fallback policy. Scope
       // comes from the server, not model JSON.
-      try {return await runAuthorized({scope,operationId,protocol,request,deadline,signal,sink,...(nativeContext===undefined?{}:{nativeContext:Object.freeze({model:nativeContext.model,action:nativeContext.action,fallbackAllowed:nativeContext.fallbackAllowed})})});}
+      try {return await runAuthorized({scope,operationId,protocol,request,deadline,signal,sink,...(cleanup===undefined?{}:{cleanup}),...(nativeContext===undefined?{}:{nativeContext:Object.freeze({model:nativeContext.model,action:nativeContext.action,fallbackAllowed:nativeContext.fallbackAllowed})})});}
       catch{return unavailable;}
     },
   });

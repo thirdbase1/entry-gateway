@@ -90,3 +90,44 @@ the dedicated migration, restricted database role, exact private publication,
 independent funding/key attestation and Worker bootstrap are installed and
 tested. The fixture only uses loopback HTTP and disposable PostgreSQL, never
 a live provider or customer account.
+
+### Native ingress ownership and per-instance envelope
+
+Every explicitly enabled native v2 HTTP route first performs the existing
+synchronous bearer authentication/rate guard before even parsing private
+operator envelope settings, then reserves the existing
+weighted ingress envelope **before** parsing its body. Rejected slow
+uploads never own an envelope and their input is promptly closed. The v1 default and
+legacy test-only registry path are unchanged. A late enable/disable or
+uninstalled/ambiguous Worker authority is refused instead of falling through
+to the other runtime. Authentication and existing guards still precede the
+first trusted Worker authority initialization.
+
+The estimate reserves the full 256 KiB decoded-input cap and configured
+response budget (with conservative input/output multipliers and fixed
+overhead). `GATEWAY_V2_NATIVE_INGRESS_MAX_LEASES` defaults to 8;
+`GATEWAY_V2_NATIVE_INGRESS_READ_MS` defaults to 10,000. The existing native
+response limit defaults to 256 KiB aggregate and can explicitly be raised
+(up to 32 MiB) with `GATEWAY_V2_NATIVE_INGRESS_RESPONSE_BYTES`; a smaller
+trusted runtime response limit may also be used. Installation refuses a
+runtime limit greater than its admitted envelope. The Worker additionally
+refuses an envelope estimate above 32 MiB total or more than 16 leases.
+Larger responses therefore require appropriately fewer concurrent leases.
+This is an explicit staged aggregate response limit, not a claim that
+streaming holds the entire aggregate in memory. Existing per-event output
+bounds, incremental forwarding and backpressure remain. Oversize input or
+output is refused/interrupted, not silently truncated or retried.
+
+The envelope releases only after the actual downstream sink finishes/closes
+**and** all request-owned work (including abandoned auth, publication, SQL,
+quote, transport, receipt and cancellation callbacks) has completed. The
+dedicated Neon executor propagates its already-native underlying I/O promise
+to the envelope even after its own timeout race returns. Any alternate
+trusted query adapter must provide equivalent actual ownership tracking. Client
+disconnect or a timeout is never proof of callback completion. A late
+transport response and its actual cancellation remain owned. The durable
+operation/account limits still retain unknown spend independently. Worker
+waitUntil requests local cleanup lifetime subject to platform limits; no
+claim is made that an isolate survives this lifetime or owns other isolates'
+requests, that the estimate measures actual heap, or that this provides a
+global memory/concurrency cap.

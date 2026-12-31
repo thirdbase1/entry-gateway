@@ -17,8 +17,8 @@ test("actual Worker native HTTP entry is legacy by default and explicit uninstal
   const bundled=spawnSync(wrangler,["deploy","--dry-run","--outdir",dir,"--keep-vars","--upload-source-maps=false"],{encoding:"utf8",env:{PATH:process.env.PATH??"/usr/bin:/bin",HOME:dir,TMPDIR:dir,WRANGLER_SEND_METRICS:"false"},timeout:20000});
   assert.equal(bundled.status,0,bundled.stderr);assert.ok((await readFile(join(dir,"worker.js"),"utf8")).length>0);
   await writeFile(join(dir,"outbound.mjs"),'export default {fetch(){console.log("UNEXPECTED_OUTBOUND");return Response.json({error:"fixture never permits outbound"},{status:403});}}');
-  const run=async enabled=>{
-   const values={RUNTIME:"cloudflare",GATEWAY_API_KEYS:fixtureKey,MODEL_DISCOVERY_JSON:"[]",REQUEST_LOG:"false",RATE_LIMIT_RPS:"1000",RATE_LIMIT_BURST:"1000",UPSTREAM_HOST_ALLOWLIST:"fixture-provider.invalid",...(enabled?{GATEWAY_V2_RUNTIME_ENABLED:"1"}:{})};
+  const run=async (enabled,malformed=false)=>{
+   const values={RUNTIME:"cloudflare",GATEWAY_API_KEYS:fixtureKey,MODEL_DISCOVERY_JSON:"[]",REQUEST_LOG:"false",RATE_LIMIT_RPS:"0.01",RATE_LIMIT_BURST:"1",UPSTREAM_HOST_ALLOWLIST:"fixture-provider.invalid",...(enabled?{GATEWAY_V2_RUNTIME_ENABLED:"1"}:{}),...(malformed?{GATEWAY_V2_NATIVE_INGRESS_MAX_LEASES:"invalid"}:{})};
    const config=join(dir,"fixture.capnp");
    await writeFile(config,`using Workerd = import "/workerd/workerd.capnp";\nconst config :Workerd.Config=(services=[(name="fixture",worker=(modules=[(name="worker.js",esModule=embed "worker.js")],compatibilityDate="2026-12-07",compatibilityFlags=["nodejs_compat"],globalOutbound="synthetic",bindings=[${Object.entries(values).map(([k,v])=>binding(k,v)).join(",")}])),(name="synthetic",worker=(modules=[(name="outbound.mjs",esModule=embed "outbound.mjs")],compatibilityDate="2026-12-07"))],sockets=[(name="probe",address="127.0.0.1:0",http=(),service="fixture")]);`);
    child=spawn(binary,["serve",config,"--control-fd","3"],{stdio:["ignore","pipe","pipe","pipe"],env:{PATH:process.env.PATH??"/usr/bin:/bin"}});
@@ -32,6 +32,6 @@ test("actual Worker native HTTP entry is legacy by default and explicit uninstal
    await pause(100);assert.ok(!output.includes("UNEXPECTED_OUTBOUND"));
    child.kill("SIGTERM");await once(child,"exit");child=null;
   };
-  await run(false);await run(true);
+  await run(false);await run(true);await run(true,true);
  }finally{if(child&&child.exitCode===null){child.kill("SIGTERM");await once(child,"exit");}await rm(dir,{recursive:true,force:true});}
 });

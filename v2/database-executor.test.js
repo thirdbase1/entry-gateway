@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { neonConfig } from "@neondatabase/serverless";
 import { createV2DatabaseExecutor,createV2DatabaseExecutorFromBindings } from "./database-executor.js";
 import { V2_SQL } from "./database-statements.js";
+import { cleanupTracker } from "./local-ingress-adapter.js";
 const fakeUrl="postgresql://fixture:fixture@fixture.neon.tech/fixture";
 const params=["a".repeat(64),"b".repeat(64),"c".repeat(64)];
 const response=(v="claimed")=>new Response(JSON.stringify({fields:[{name:"result",dataTypeID:25}],rows:[[v]]}),{headers:{"content-type":"application/json"}});
@@ -28,9 +29,10 @@ test("actual Neon driver executes exactly one fixed query and rejects arbitrary 
   await assert.rejects(db.query("SELECT 1",[]),/v2_database_invalid_query/);assert.equal(calls,0);
   await assert.rejects(db.query(V2_SQL.logicalClaim,[...params,"excess"]),/v2_database_invalid_query/);assert.equal(calls,0);
   assert.deepEqual(await db.query(V2_SQL.logicalClaim,params),[{result:"claimed"}]);assert.equal(calls,1);
-  hold=true;await assert.rejects(db.query(V2_SQL.logicalClaim,params),/v2_database_unconfirmed/);assert.equal(calls,2);assert.equal(signals[1].aborted,true);
+  const cleanup=cleanupTracker();
+  hold=true;await assert.rejects(db.query(V2_SQL.logicalClaim,params,{cleanup}),/v2_database_unconfirmed/);assert.equal(calls,2);assert.equal(signals[1].aborted,true);assert.equal(cleanup.pending(),1);
   await assert.rejects(db.query(V2_SQL.logicalClaim,params),/v2_database_unconfirmed/);assert.equal(calls,2); // transport ignored abort, still owns slot
-  hold=false;resolveHeld(response());await new Promise(resolve=>setTimeout(resolve,10));
+  hold=false;resolveHeld(response());await cleanup.wait();assert.equal(cleanup.pending(),0);
   assert.deepEqual(await db.query(V2_SQL.logicalClaim,params),[{result:"claimed"}]);assert.equal(calls,3);assert.notEqual(signals[2],signals[1]);assert.equal(signals[2].aborted,false);
  }finally{neonConfig.fetchFunction=previous;neonConfig.fetchEndpoint=previousEndpoint;}
 });

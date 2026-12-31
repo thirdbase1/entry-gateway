@@ -3,14 +3,16 @@ import { createWeightedAdmission, estimateReservationBytes } from "./weighted-ad
 import { createIngressOwnership } from "./ingress-ownership.js";
 export const INPUT_CAP=256*1024, OUTPUT_CAP=256*1024;
 const LIMITS={decodedInputBytes:INPUT_CAP,responseBudgetBytes:OUTPUT_CAP,inputMultiplier:5,outputMultiplier:5,fixedBytes:128*1024};
-const WEIGHT=estimateReservationBytes(LIMITS);
 
-function cleanupTracker(){
+
+function cleanupTracker(parent){
   const pending=new Set();
   return Object.freeze({
     track(promise){
       const work=Promise.resolve(promise).then(()=>{},()=>{});
       pending.add(work);
+      // Forward the same native promise, never re-assimilate a thenable.
+      parent?.track(work);
       void work.then(()=>pending.delete(work));
     },
     pending:()=>pending.size,
@@ -105,11 +107,31 @@ async function invoke(guard,req,res){
 function error(res,status,type,message){
   if(!res.destroyed&&!res.headersSent)res.status(status).json({error:{type,message}});
 }
-export function createLocalIngress({maxLeases=64,readMs=2000,cleanupMs=500,guards,handle,headers}){
+// The actual native server calls this before reading optional private gate
+// configuration. This uses the existing synchronous bearer/rate guard once.
+export function closeRejectedIngressInput(req,res,{cleanupMs=500,holdWork}={}){
+ const closed=closeInputAfterReply(req,res,cleanupMs);
+ if(holdWork)holdWork(closed);
+ void closed.catch(()=>{});
+}
+export function authenticateIngress(req,res,authenticate,options){
+ let admitted=false;
+ try{authenticate(req,res,()=>{admitted=true;});}
+ catch{error(res,503,"ServiceUnavailableError","No verified native route is available.");}
+ if(admitted&&!res.headersSent&&!res.destroyed)return true;
+ if(!res.headersSent&&!res.destroyed)error(res,503,"ServiceUnavailableError","No verified native route is available.");
+ closeRejectedIngressInput(req,res,options);
+ return false;
+}
+export function createLocalIngress({maxLeases=64,readMs=2000,cleanupMs=500,responseBudgetBytes=OUTPUT_CAP,maxEnvelopeBytes=Number.MAX_SAFE_INTEGER,guards,handle,headers,holdWork,capacityMessage="Local fixture capacity unavailable.",closeRejectedInput=false,hideInternalErrors=false}){
   if(!Number.isSafeInteger(maxLeases)||maxLeases<1||maxLeases>64)throw Error("invalid local fixture lease count");
   if(!Number.isSafeInteger(readMs)||readMs<100||readMs>10000||!Number.isSafeInteger(cleanupMs)||cleanupMs<100||cleanupMs>2000)throw Error("invalid local fixture input deadlines");
-  const gate=createWeightedAdmission({budgetBytes:WEIGHT*maxLeases,maxLeases});
-  const ownership=createIngressOwnership(gate,LIMITS);
+  if(!Number.isSafeInteger(responseBudgetBytes)||responseBudgetBytes<1024||responseBudgetBytes>32*1024*1024)throw Error("invalid local response envelope");
+  const limits={...LIMITS,responseBudgetBytes};
+  const weight=estimateReservationBytes(limits),budgetBytes=weight*maxLeases;
+  if(!Number.isSafeInteger(maxEnvelopeBytes)||maxEnvelopeBytes<budgetBytes)throw Error("local envelope estimate exceeds configured bound");
+  const gate=createWeightedAdmission({budgetBytes,maxLeases});
+  const ownership=createIngressOwnership(gate,limits);
   return Object.freeze({
     snapshot:()=>gate.snapshot(),
     middleware(req,res,next){
@@ -119,13 +141,21 @@ export function createLocalIngress({maxLeases=64,readMs=2000,cleanupMs=500,guard
         // No parsing or native dispatch is attempted. Close the unused input
         // connection instead of materializing any rejected request body.
         res.setHeader("Connection","close");res.setHeader("Retry-After","1");
-        error(res,503,"ServiceUnavailableError","Local fixture capacity unavailable.");
-        req.resume();return;
+        if(closeRejectedInput){
+          const closed=closeInputAfterReply(req,res,cleanupMs);
+          error(res,503,"ServiceUnavailableError",capacityMessage);
+          if(holdWork)holdWork(closed);
+          void closed.catch(()=>{});
+        }else{
+          error(res,503,"ServiceUnavailableError",capacityMessage);
+          req.resume();
+        }
+        return;
       }
       const cleanup=cleanupTracker();
       res.locals.v2IngressCleanup=cleanup;
       res.once("finish",()=>lease.finishSink());res.once("close",()=>lease.finishSink());
-      void (async()=>{
+      const work=(async()=>{
         try{
           const decoded=await decode(req,readMs);
           if(decoded.early)cleanup.track(closeInputAfterReply(req,res,cleanupMs));
@@ -136,7 +166,12 @@ export function createLocalIngress({maxLeases=64,readMs=2000,cleanupMs=500,guard
             if(disconnected(req,res)||!await invoke(guard,req,res))return;
           }
           if(!disconnected(req,res))await handle(req,res);
-        }catch(e){if(!disconnected(req,res))next(e);}
+        }catch(e){
+          if(!disconnected(req,res)){
+            if(hideInternalErrors)error(res,503,"ServiceUnavailableError","No verified native route is available.");
+            else next(e);
+          }
+        }
         finally{
           // Do not end admission on transport close alone. Keep ownership
           // while cancelled reader promises still own local resources.
@@ -146,6 +181,11 @@ export function createLocalIngress({maxLeases=64,readMs=2000,cleanupMs=500,guard
           lease.finishWork();
         }
       })();
+      // Workerd may keep the actual request cleanup alive through its
+      // waitUntil lifecycle. This is not a distributed lease or a guarantee
+      // that an isolate survives its platform limit.
+      if(holdWork)holdWork(work);
+      void work.catch(()=>{});
     },
   });
 }

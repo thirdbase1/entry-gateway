@@ -4,7 +4,7 @@ import {createHash,randomUUID} from "node:crypto";
 import {readFile} from "node:fs/promises";
 import {createDurableRoutePublicationAuthority,publicationCommitmentKeyCheck} from "./durable-route-publication.js";
 import {compileTrustedRouteTable} from "./trusted-route-table.js";
-import {createServer} from "node:http";
+import {createServer,request as rawRequest} from "node:http";
 import {once} from "node:events";
 import {createNativeHttpNeonFixture} from "./native-http-neon-fixture.mjs";
 const port=Number(process.env.GATEWAY_V2_FIXTURE_PORT);
@@ -35,13 +35,13 @@ test(`feature-disabled native HTTP route and actual staged transport/accounting 
  const connection={host:"127.0.0.1",port,username:"fixture",password:"",ssl:false,connect_timeout:5};
  const admin=postgres({...connection,database:"postgres",max:1});
  const database="gw_v2_native_http_fixture_"+randomUUID().replaceAll("-","");
- let sql,ddl,server,secondServer,upstream,neonFixture,blockArrival,blockRelease;
+ let sql,ddl,server,secondServer,ingressServer,invalidConfigServer,upstream,neonFixture,blockArrival,blockRelease;
  const saved={...process.env};
  try{
   await admin`CREATE DATABASE ${admin(database)}`;sql=postgres({...connection,database,max:16});ddl=postgres({...connection,database,max:1});
   for(const file of ["0006-v2-accounting.sql","0007-v2-dispatch-fence.sql","0008-v2-provider-account-cap.sql","0009-v2-provider-request-binding.sql","0010-v2-provider-availability.sql","0011-v2-logical-operation-fence.sql","0012-v2-route-publication.sql","0013-v2-provider-concurrency.sql"])await ddl.unsafe(await readFile(new URL("../migrations/"+file,import.meta.url),"utf8"));
   const authority=hash("fixture-native-http-authority"),commitmentKeyId=hash("fixture-key-generation"),privateCommitmentKey=Buffer.alloc(32,92);
-  neonFixture=viaNeon?await createNativeHttpNeonFixture(sql):null;
+  neonFixture=viaNeon?await createNativeHttpNeonFixture(sql,{queryTimeoutMs:1000}):null;
   const query=neonFixture?.query??((text,params)=>sql.unsafe(text,params));
   const publicationAuthority={authority,commitmentKeyId,privateCommitmentKey};
   await sql`INSERT INTO gw_v2_publication_heads(authority,commitment_key_id,commitment_key_check) VALUES(${authority},${commitmentKeyId},${publicationCommitmentKeyCheck(authority,privateCommitmentKey)})`;
@@ -53,7 +53,7 @@ test(`feature-disabled native HTTP route and actual staged transport/accounting 
   await sql`INSERT INTO gw_v2_budgets(scope,provider_cap,charge_cap) VALUES(${scopes[0]},1000,2000)`;
   // No inherited deployment/metrics/provider secrets or remote services.
   for(const k of Object.keys(process.env))delete process.env[k];
-  Object.assign(process.env,{NODE_ENV:"test",VERCEL:"1",GATEWAY_API_KEYS:keys.join(","),METRICS_BEARER_KEY:"synthetic-metrics-key-0123456789",MODEL_DISCOVERY_JSON:"[]",UPSTREAM_HOST_ALLOWLIST:"fixture-0.invalid,fixture-1.invalid,fixture-2.invalid,fixture-3.invalid",REQUEST_LOG:"false",RATE_LIMIT_RPS:"10000",RATE_LIMIT_BURST:"10000",GATEWAY_IMAGE_GENERATION_ENABLED:"0",GATEWAY_DECISIONS_ENABLED:"0"});
+  Object.assign(process.env,{NODE_ENV:"test",VERCEL:"1",GATEWAY_API_KEYS:keys.join(","),METRICS_BEARER_KEY:"synthetic-metrics-key-0123456789",MODEL_DISCOVERY_JSON:"[]",UPSTREAM_HOST_ALLOWLIST:"fixture-0.invalid,fixture-1.invalid,fixture-2.invalid,fixture-3.invalid",REQUEST_LOG:"false",RATE_LIMIT_RPS:"10000",RATE_LIMIT_BURST:"10000",GATEWAY_IMAGE_GENERATION_ENABLED:"0",GATEWAY_DECISIONS_ENABLED:"0",GATEWAY_V2_NATIVE_INGRESS_MAX_LEASES:"16"});
   const mod=await import("../server.js?native-v2-http-fixture");
   server=createServer(mod.default);server.listen(0,"127.0.0.1");await once(server,"listening");
   const origin="http://127.0.0.1:"+server.address().port;
@@ -81,6 +81,10 @@ test(`feature-disabled native HTTP route and actual staged transport/accounting 
       res.setHeader("Content-Type","text/event-stream");
       const prefix={id:"chatcmpl-fixture",object:"chat.completion.chunk",created:1,model:"fixture-native-2"};
       res.write('data: '+JSON.stringify({...prefix,choices:[{index:0,delta:{role:"assistant",content:"fixture"},finish_reason:null}]})+'\n\n');
+      if(behavior==="large-stream")for(let i=0;i<20;i++){
+        const frame='data: '+JSON.stringify({...prefix,choices:[{index:0,delta:{content:"x".repeat(60*1024)},finish_reason:null}]})+'\n\n';
+        if(!res.write(frame))await once(res,"drain");
+      }
       const terminal='data: '+JSON.stringify({...prefix,choices:[{index:0,delta:{},finish_reason:"stop"}],usage:{prompt_tokens:8,completion_tokens:2}})+'\n\ndata: [DONE]\n\n';
       await new Promise(resolve=>setTimeout(resolve,10));res.write(terminal.slice(0,23));
       await new Promise(resolve=>setTimeout(resolve,10));res.end(terminal.slice(23));
@@ -184,7 +188,7 @@ test(`feature-disabled native HTTP route and actual staged transport/accounting 
   behavior="blocked";
   const arrived=new Promise(resolve=>{blockArrival=resolve;});
   const first=request("fixture-distributed-inflight");
-  await arrived;
+  await Promise.race([arrived,new Promise((_,reject)=>{const timer=setTimeout(()=>reject(Error("distributed arrival timeout")),3000);timer.unref?.();})]);
   assert.equal(calls.length,expectedCalls+1);
   const denied=await second("fixture-distributed-capacity");assert.equal(denied.status,503);
   await denied.text();assert.equal(calls.length,expectedCalls+1);
@@ -231,9 +235,106 @@ test(`feature-disabled native HTTP route and actual staged transport/accounting 
   assert.equal((await freeClaim(aged))[0].result,aged.attempt);
   // Account cost remains exactly zero, independent of concurrency occupancy.
   assert.equal((await sql`SELECT provider_held_spent FROM gw_v2_provider_accounts WHERE account=${freeAccount}`)[0].provider_held_spent,"0");
+  // Actual native ingress owns one pre-parser envelope. A timed-out
+  // callback may keep the request's data alive after a 503/disconnect.
+  await sql`UPDATE gw_v2_provider_accounts SET unresolved_operation_cap=100 WHERE account=${accounts[2]}`;
+  assert.equal((await sql`SELECT gw_v2_set_provider_availability(${accounts[0]},1,'paused',NULL) AS result`)[0].result,"updated");
+  process.env.GATEWAY_V2_NATIVE_INGRESS_MAX_LEASES="1";
+  process.env.GATEWAY_V2_NATIVE_INGRESS_RESPONSE_BYTES=String(2*1024*1024);
+  const ingressMod=await import("../server.js?native-v2-http-ingress-instance");
+  let gateHang=false,gateStarted,gateRelease,loadCount=0;
+  assert.equal(await ingressMod.installGatewayV2NativeRuntime({...runtimeConfig,
+    loadPublishedInput:()=>{loadCount++;if(!gateHang)return fixture();return new Promise(resolve=>{gateRelease=()=>resolve(fixture());gateStarted();});}
+  }),true);
+  ingressServer=createServer(ingressMod.default);ingressServer.listen(0,"127.0.0.1");await once(ingressServer,"listening");
+  const ingressOrigin="http://127.0.0.1:"+ingressServer.address().port;
+  const gateRequest=(id,value=body,signal)=>fetch(ingressOrigin+"/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+keys[0],"idempotency-key":id,"x-entry-provider-fallback":"1"},body:JSON.stringify(value),signal});
+  const timedArrival=(p,label)=>Promise.race([p,new Promise((_,reject)=>{const timer=setTimeout(()=>reject(Error("fixture arrival timeout: "+label)),3000);timer.unref?.();})]);
+  const waitGate=async n=>{for(let i=0;i<100;i++){if(ingressMod.nativeIngressSnapshot()?.active===n)return;await new Promise(r=>setTimeout(r,10));}assert.equal(ingressMod.nativeIngressSnapshot()?.active,n);};
+  // An unauthenticated slow upload must be refused without waiting for
+  // its declared body, allocating a lease, or reading publication data.
+  let invalidInput;
+  const invalidSlow=await new Promise((resolve,reject)=>{
+    const req=invalidInput=rawRequest(ingressOrigin+"/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json","content-length":"100000",authorization:"Bearer invalid-synthetic-key"}},res=>{
+      res.resume();resolve(res.statusCode);
+    });
+    req.once("error",reject);req.setTimeout(1000,()=>{req.destroy();reject(Error("invalid bearer waited for input"));});req.write('{"partial":');
+  });
+  assert.equal(invalidSlow,401);assert.equal(ingressMod.nativeIngressSnapshot(),null);assert.equal(loadCount,0);
+  // The still-incomplete unauthorized upload does not prevent a valid
+  // authenticated request from reaching its existing durable replay fence.
+  const beforeInvalid=calls.length;
+  assert.equal((await gateRequest("fixture-distributed-same-key")).status,409);
+  assert.equal(calls.length,beforeInvalid);invalidInput.destroy();await waitGate(0);loadCount=0;
+  const oversized=await gateRequest("fixture-ingress-oversized",{...body,messages:[{role:"user",content:"x".repeat(270*1024)}]});
+  assert.equal(oversized.status,413);await oversized.text();await waitGate(0);assert.equal(loadCount,0);
+  gateHang=true;let gateArrived=new Promise(resolve=>{gateStarted=resolve;});
+  const timed=gateRequest("fixture-ingress-hung-load");await timedArrival(gateArrived,"hung load");assert.equal(ingressMod.nativeIngressSnapshot().active,1);
+  assert.equal((await timed).status,503);assert.equal(ingressMod.nativeIngressSnapshot().active,1);
+  const before=loadCount;
+  assert.equal((await gateRequest("fixture-ingress-hung-load")).status,503);
+  assert.equal((await gateRequest("fixture-ingress-other-key")).status,503);
+  assert.equal(loadCount,before);assert.equal(ingressMod.nativeIngressSnapshot().active,1);
+  gateHang=false;gateRelease();await waitGate(0);
+  // Abort an independently started callback. Transport close is not the
+  // actual callback completion or permission to reuse its reservation.
+  gateHang=true;gateArrived=new Promise(resolve=>{gateStarted=resolve;});
+  const controller=new AbortController();
+  const aborted=gateRequest("fixture-ingress-aborted-load",body,controller.signal);
+  const reject=assert.rejects(aborted);await timedArrival(gateArrived,"aborted load");controller.abort();await reject;
+  assert.equal(ingressMod.nativeIngressSnapshot().active,1);
+  assert.equal((await gateRequest("fixture-ingress-after-abort")).status,503);
+  gateHang=false;gateRelease();await waitGate(0);
+  if(viaNeon){
+    // Even the executor's own deadline rejects its query promise before
+    // an abort-ignoring native Neon transport resolves. Keep the same
+    // ingress envelope until that actual transport's eventual completion.
+    const held=neonFixture.holdNext();
+    const stalled=gateRequest("fixture-ingress-neon-timeout");
+    await timedArrival(held.arrived,"held Neon transport");
+    assert.equal((await stalled).status,503);
+    await new Promise(resolve=>setTimeout(resolve,1100)); // both awaits expired
+    assert.equal(ingressMod.nativeIngressSnapshot().active,1);
+    assert.equal((await gateRequest("fixture-ingress-neon-still-owned")).status,503);
+    held.release();await waitGate(0);
+  }
+  // Known durable logical replay is still a conflict after local envelope
+  // recovery. No new provider dispatch or replay is introduced by the gate.
+  const callsBeforeGate=calls.length;
+  assert.equal((await gateRequest("fixture-distributed-same-key")).status,409);
+  await waitGate(0);assert.equal(calls.length,callsBeforeGate);
+  behavior="blocked";const gateDispatch=new Promise(resolve=>{blockArrival=resolve;});
+  const activeStream=gateRequest("fixture-ingress-stream",{...body,stream:true});await timedArrival(gateDispatch,"active stream");
+  assert.equal(ingressMod.nativeIngressSnapshot().active,1);
+  assert.equal((await gateRequest("fixture-ingress-while-streaming")).status,503);
+  behavior="json";blockRelease();const completedStream=await activeStream;assert.equal(completedStream.status,200);
+  assert.match(await completedStream.text(),/data: \[DONE\]/);await waitGate(0);assert.equal(calls.length,callsBeforeGate+1);
+  // Explicit operator response budget supports real multi-event streams
+  // above 1 MiB without silently shrinking the configured aggregate limit.
+  behavior="large-stream";const long=await gateRequest("fixture-ingress-long-stream",{...body,stream:true});
+  assert.equal(long.status,200);const longWire=await long.text();assert.ok(longWire.length>1024*1024);
+  assert.match(longWire,/data: \[DONE\]/);await waitGate(0);assert.equal(calls.length,callsBeforeGate+2);
+  const gateSnapshot=ingressMod.nativeIngressSnapshot();
+  assert.equal(gateSnapshot.usedBytes,0);assert.equal(gateSnapshot.active,0);assert.ok(gateSnapshot.rejected>=4);
+  // Invalid private gate configuration cannot turn an invalid bearer into
+  // an availability response or consume a lease. Valid authenticated
+  // traffic is refused before parsing the still-incomplete request.
+  process.env.GATEWAY_V2_NATIVE_INGRESS_MAX_LEASES="invalid";
+  const invalidConfigMod=await import("../server.js?native-v2-http-invalid-config");
+  invalidConfigServer=createServer(invalidConfigMod.default);invalidConfigServer.listen(0,"127.0.0.1");await once(invalidConfigServer,"listening");
+  const badOrigin="http://127.0.0.1:"+invalidConfigServer.address().port;
+  const partialStatus=token=>new Promise((resolve,reject)=>{
+    const req=rawRequest(badOrigin+"/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json","content-length":"100000",authorization:"Bearer "+token}},res=>{res.resume();resolve(res.statusCode);req.destroy();});
+    req.once("error",reject);req.setTimeout(1000,()=>{req.destroy();reject(Error("private config waited for input"));});req.write('{"partial":');
+  });
+  assert.equal(await partialStatus("invalid-synthetic-key"),401);
+  assert.equal(await partialStatus(keys[0]),503);
+  assert.equal(invalidConfigMod.nativeIngressSnapshot(),null);
   if(viaNeon)assert.ok(neonFixture.calls()>10,"runtime must exercise the actual Neon wire");
  }finally{
   blockRelease?.();
+  if(invalidConfigServer){invalidConfigServer.closeAllConnections();await new Promise(resolve=>invalidConfigServer.close(resolve));}
+  if(ingressServer){ingressServer.closeAllConnections();await new Promise(resolve=>ingressServer.close(resolve));}
   if(secondServer){secondServer.closeAllConnections();await new Promise(resolve=>secondServer.close(resolve));}
   if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
   if(upstream){upstream.closeAllConnections();await new Promise(resolve=>upstream.close(resolve));}

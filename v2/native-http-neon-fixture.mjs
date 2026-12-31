@@ -5,10 +5,10 @@ import {createServer} from "node:http";
 import {neonConfig} from "@neondatabase/serverless";
 import {V2_SQL} from "./database-statements.js";
 import {createV2DatabaseExecutorFromBindings} from "./database-executor.js";
-export async function createNativeHttpNeonFixture(sql) {
+export async function createNativeHttpNeonFixture(sql,{queryTimeoutMs=3000}={}) {
  const fakeUrl="postgresql://fixture:fixture@fixture.neon.tech/fixture";
  const priorEndpoint=neonConfig.fetchEndpoint,priorFetch=neonConfig.fetchFunction;
- const allowed=new Set(Object.values(V2_SQL));let calls=0;
+ const allowed=new Set(Object.values(V2_SQL));let calls=0,heldFetch=null;
  const server=createServer(async(req,res)=>{
   try{
    assert.equal(req.method,"POST");assert.equal(req.headers["neon-connection-string"],fakeUrl);
@@ -23,7 +23,23 @@ export async function createNativeHttpNeonFixture(sql) {
  await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve);});
  const endpoint=`http://127.0.0.1:${server.address().port}/sql`;
  neonConfig.fetchEndpoint=endpoint;
- neonConfig.fetchFunction=(url,opts)=>{assert.equal(url,endpoint);return fetch(url,opts);};
- const db=createV2DatabaseExecutorFromBindings({GATEWAY_V2_DATABASE_ENABLED:"1",GATEWAY_V2_DATABASE_URL:fakeUrl,GATEWAY_V2_DATABASE_MAX_INFLIGHT:"4"});
- return {query:db.query,calls:()=>calls,async close(){neonConfig.fetchEndpoint=priorEndpoint;neonConfig.fetchFunction=priorFetch;await new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});}};
+ neonConfig.fetchFunction=async(url,opts)=>{
+  assert.equal(url,endpoint);
+  if(heldFetch){
+    const held=heldFetch;heldFetch=null;held.arrive();await held.wait;
+    // Simulate a transport that ignores abort until its actual completion.
+    // It does not issue any late database request after cancellation.
+    if(opts.signal?.aborted)throw Error("synthetic transport aborted");
+  }
+  return fetch(url,opts);
+ };
+ const db=createV2DatabaseExecutorFromBindings({GATEWAY_V2_DATABASE_ENABLED:"1",GATEWAY_V2_DATABASE_URL:fakeUrl,GATEWAY_V2_DATABASE_MAX_INFLIGHT:"4",GATEWAY_V2_DATABASE_QUERY_TIMEOUT_MS:String(queryTimeoutMs)});
+ return {query:db.query,calls:()=>calls,holdNext(){
+   if(heldFetch)throw Error("fixture already holds a fetch");
+   let arrive,release;
+   const arrived=new Promise(resolve=>{arrive=resolve;});
+   const wait=new Promise(resolve=>{release=resolve;});
+   heldFetch={arrive,wait};
+   return {arrived,release};
+ },async close(){neonConfig.fetchEndpoint=priorEndpoint;neonConfig.fetchFunction=priorFetch;await new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});}};
 }
