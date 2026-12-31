@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "entry-gateway-v2-isolated-canary",
+  "main": "canary-worker.js",
+  "compatibility_date": "2026-12-07",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [],
+  // No account identifier, public custom domain, automatic production target,
+  // legacy provider bindings, metrics URL, or secret values.
+  "keep_vars": false,
+  "vars": {
+    "RUNTIME": "cloudflare",
+    "NODE_ENV": "production",
+    "GATEWAY_V2_CANARY_ENABLED": "0",
+    "GATEWAY_V2_RUNTIME_ENABLED": "0",
+    "GATEWAY_V2_DATABASE_ENABLED": "0",
+    "GATEWAY_V2_DATABASE_ROLE_MODE": "isolated-conifer-runtime-v1",
+    "GATEWAY_IMAGE_GENERATION_ENABLED": "0",
+    "GATEWAY_DECISIONS_ENABLED": "0",
+    "MAX_DAILY_SPEND_USD": "0",
+    "MODEL_ROUTES_JSON": "[]",
+    "MODEL_DISCOVERY_JSON": "[]",
+    "MAX_CONCURRENT_REQUESTS": "1",
+    "GATEWAY_V2_NATIVE_INGRESS_MAX_LEASES": "1",
+    "GATEWAY_V2_DATABASE_MAX_INFLIGHT": "1",
+    "REQUEST_LOG": "false"
+  },
+  "observability": {"enabled": false},
+  "alias": {"iconv-lite": "./shims/iconv-lite.js"}
+}
