@@ -1,5 +1,6 @@
 // Trusted Worker startup composition. No provider-specific authority is
 // enrolled by default. This module reads no credentials or bindings at import.
+import { isConiferNamedPrepaidContract } from "./conifer-named-prepaid-contract.js";
 import { createV2DatabaseExecutorFromBindings } from "./database-executor.js";
 const token=v=>typeof v==="string"&&v.length===64&&/^[a-f0-9]{64}$/.test(v);
 const unavailable=()=>Error("v2_worker_authority_unavailable");
@@ -30,23 +31,32 @@ function captureAuthority(raw,authorityId,keyId){
   return Object.freeze({enrollments:captureEnrollments(source.enrollments),
     loadPublishedInput:source.loadPublishedInput,requestBounds:source.requestBounds,
     async resolveContract(identity){
-      const contract=record(await source.resolveContract(identity),[...contractIdentity,"authority","quotePrepared","extractReceipt","verifyReceipt"]);
-      if(!contractIdentity.every(k=>contract[k]===identity[k])||typeof contract.authority!=="string"||![contract.quotePrepared,contract.extractReceipt,contract.verifyReceipt].every(fn=>typeof fn==="function"))throw unavailable();
+      const returned=await source.resolveContract(identity);
+      if(isConiferNamedPrepaidContract(returned)){
+        if(!contractIdentity.every(k=>returned[k]===identity[k])||typeof returned.expectedKeyId!=="string"||!/^key_[A-Z0-9]{26}$/.test(returned.expectedKeyId))throw unavailable();
+        return returned; // preserve provider-specific issued object brand
+      }
+      const contract=record(returned,[...contractIdentity,"authority","quotePrepared","extractReceipt","verifyReceipt"]);
+      if(!contractIdentity.every(k=>contract[k]===identity[k])||typeof contract.authority!=="string"||contract.authority==="conifer"||![contract.quotePrepared,contract.extractReceipt,contract.verifyReceipt].every(fn=>typeof fn==="function"))throw unavailable();
       return Object.freeze(contract);
     },
     async resolveCredential(input){
-      const {identity}=input;
-      const verified=record(await source.resolveCredential(input),["providerAccount","credentialGeneration","transportGeneration","credential"]);
+      const {identity,expectedKeyId}=input;
+      const verified=record(await source.resolveCredential(input),["providerAccount","credentialGeneration","transportGeneration","credential",...(expectedKeyId===undefined?[]:["expectedKeyId"])]);
+      if(expectedKeyId!==undefined&&(typeof expectedKeyId!=="string"||!/^key_[A-Z0-9]{26}$/.test(expectedKeyId)||verified.expectedKeyId!==expectedKeyId))throw unavailable();
       if(verified.providerAccount!==identity.providerAccount||verified.credentialGeneration!==identity.credentialGeneration||verified.transportGeneration!==identity.transportGeneration||
         typeof verified.credential!=="string"||verified.credential.length<1||verified.credential.length>8192||!/^[\x21-\x7e]+$/.test(verified.credential))throw unavailable();
       // Actual key value crosses only the internal trusted dispatch boundary.
-      return verified.credential;
+      return expectedKeyId===undefined?verified.credential:{key:verified.credential,providerAccount:verified.providerAccount,credentialGeneration:verified.credentialGeneration,expectedKeyId};
     },
   });
 }
 function bounded(work,ms,ctx){
   const controller=new AbortController();let timer;
   const actual=Promise.resolve().then(()=>work(controller.signal));
+  // Request-owned tracker retains actual I/O even after a bounded await
+  // gives up. Never store this promise in the shared isolate state.
+  ctx?.cleanup?.track(actual);
   const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();
     // This is request-scoped cleanup only. A late result is never installed
     // by the bootstrap state machine after the timeout.

@@ -63,6 +63,10 @@ const witnessData=new WeakMap();
 function capture(input,principal) {
   const publication=ownData(input,"publication"),bindings=ownData(input,"bindings"),bindingRevision=ownData(input,"bindingRevision");
   let aliasesByModel=ownData(input,"aliasesByModel");
+  let operatorPolicy=ownData(input,"operatorPolicy");
+  if(operatorPolicy===INVALID&&!Object.hasOwn(input,"operatorPolicy"))operatorPolicy=null;
+  else if(!operatorPolicy||Object.getPrototypeOf(operatorPolicy)!==Object.prototype||!jsonData(operatorPolicy)||Buffer.byteLength(JSON.stringify(operatorPolicy),"utf8")>65536)return fail("invalid_operator_policy");
+  else operatorPolicy=cloneJson(operatorPolicy);
   if(aliasesByModel===INVALID && !Object.hasOwn(input,"aliasesByModel"))aliasesByModel=new Map();
   if(!jsonData(publication)||!publication||typeof publication!=="object"||Object.keys(publication).length!==3||!Object.hasOwn(publication,"routes")||!Array.isArray(publication.routes)||!integer(publication?.revision)||!integer(publication?.bindingRevision)||
     !integer(bindingRevision)||publication.bindingRevision!==bindingRevision||
@@ -100,26 +104,28 @@ function capture(input,principal) {
     if(typeof model!=="string")return fail("unknown_alias_model");
     clonedAliases.set(model,cloneJson(aliases));
   }
-  return {ok:true,data:{principal,publication:cloneJson(publication),bindings:clonedBindings,bindingRevision,aliasesByModel:clonedAliases}};
+  return {ok:true,data:{principal,publication:cloneJson(publication),bindings:clonedBindings,bindingRevision,aliasesByModel:clonedAliases,operatorPolicy}};
 }
 
 function revisionsOf(data){
   const bindingMeta=[...data.bindings].map(([id,b])=>[id,Object.fromEntries(keysOfBinding.map(key=>[key,b[key]]))]).sort(([a],[b])=>a.localeCompare(b));
   const exactRoutes=new Map();
+  const operatorPolicyStable=data.operatorPolicy===null?null:stable(data.operatorPolicy);
   // Only the declared routes validated by compileCaptured become publication
   // witnesses. Retired UUIDs remain in the issuer's separate history.
   for(const route of data.publication.routes){
     const b=data.bindings.get(route.bindingId);
     const approved=b.approvedModels.find(a=>a.routeId===route.routeId&&a.modelId===route.modelId);
     const native=b.nativeRoutes.get(route.routeId);
+    const nativeDefinition=Object.fromEntries(Object.entries(native).filter(([k])=>k!=="revision"));
     exactRoutes.set(approved.routeId,{routeRevision:approved.revision,providerAccount:b.providerAccount,
       credentialGeneration:b.credentialGeneration,transportGeneration:b.transportGeneration,bindingId:route.bindingId,
       // Private comparison only: raw target and credential reference never
       // enter a public digest, response, log, or persistent metadata.
-      native:stable(Object.fromEntries(Object.entries(native).filter(([k])=>k!=="revision"))),
+      native:stable(nativeDefinition),operatorPolicyStable,
       transport:stable(Object.fromEntries(["protocol","upstreamBaseURL","upstreamModel","upstreamApiKeyEnv","upstreamPath","authStyle","anthropicVersion"].filter(k=>Object.hasOwn(native,k)).map(k=>[k,native[k]])))});
   }
-  return {bindingMeta:stable(bindingMeta),exactRoutes};
+  return {bindingMeta:stable(data.operatorPolicy===null?bindingMeta:[bindingMeta,data.operatorPolicy]),exactRoutes};
 }
 
 /** Process-local staged publisher witness. One authority instance per trusted
@@ -150,7 +156,7 @@ export function createTrustedRoutePublicationAuthority({privateCommitmentKey}={}
           const prior=historicalRoutes.get(id);
           if(prior){
             if(value.routeRevision<prior.routeRevision)return fail("route_revision_conflict");
-            const nativeChanged=value.native!==prior.native;
+            const nativeChanged=value.native!==prior.native||value.operatorPolicyStable!==prior.operatorPolicyStable;
             const transportChanged=value.transport!==prior.transport;
             const scopeChanged=value.providerAccount!==prior.providerAccount||value.credentialGeneration!==prior.credentialGeneration||value.bindingId!==prior.bindingId;
             if((nativeChanged||scopeChanged||value.transportGeneration!==prior.transportGeneration)&&value.routeRevision<=prior.routeRevision)return fail("route_revision_conflict");
@@ -162,7 +168,7 @@ export function createTrustedRoutePublicationAuthority({privateCommitmentKey}={}
           if(seenGeneration!==undefined&&(seenGeneration!==value.transport||prior?.transportGeneration!==value.transportGeneration))return fail("transport_generation_conflict");
           if(prior&&prior.credentialGeneration!==value.credentialGeneration&&credentialGenerations.get(id)?.has(value.credentialGeneration))return fail("credential_generation_conflict");
         }
-        const signature=stable([data.publication,[...data.aliasesByModel].sort(([a],[b])=>a.localeCompare(b))]);
+        const signature=stable([data.publication,[...data.aliasesByModel].sort(([a],[b])=>a.localeCompare(b)),data.operatorPolicy]);
         if(current&&publicationRevision===current.publicationRevision){
           if(bindingRevision!==current.bindingRevision||signature!==current.signature||compiled.snapshotId!==current.snapshotId)
             return fail("publication_revision_conflict");
@@ -170,9 +176,13 @@ export function createTrustedRoutePublicationAuthority({privateCommitmentKey}={}
         }
         const publicationWitness=Object.freeze({});
         witnessData.set(publicationWitness,data);
+        // Commit the bounded private policy once; incorporating its token in
+        // each route commitment avoids reserializing a shared enrollment list
+        // for every route. Legacy policy-absent witnesses remain exact.
+        const policyCommitment=key&&data.operatorPolicy!==null?privateCommitment("operator-policy",stable(data.operatorPolicy)):null;
         const routeWitnesses=Object.freeze([...next.exactRoutes].sort(([a],[b])=>a.localeCompare(b)).map(([routeId,v])=>Object.freeze({
           routeId,routeRevision:v.routeRevision,providerAccount:v.providerAccount,credentialGeneration:v.credentialGeneration,transportGeneration:v.transportGeneration,
-          ...(key?{bindingCommitment:privateCommitment("binding",[routeId,v.bindingId,v.providerAccount,v.credentialGeneration,v.transportGeneration,v.native]),transportCommitment:privateCommitment("transport",[routeId,v.transport])}:{})})));
+          ...(key?{bindingCommitment:privateCommitment("binding",[routeId,v.bindingId,v.providerAccount,v.credentialGeneration,v.transportGeneration,v.native,...(policyCommitment===null?[]:[policyCommitment])]),transportCommitment:privateCommitment("transport",[routeId,v.transport])}:{})})));
         const result=Object.freeze({ok:true,publicationWitness,snapshotId:compiled.snapshotId,publicationRevision,bindingRevision,routeWitnesses});
         for(const [id,value] of next.exactRoutes){
           historicalRoutes.set(id,value);
@@ -245,7 +255,7 @@ function compileCaptured({principal,publication,bindings,bindingRevision,aliases
         const revision=digest("revision",[evidence.revision,bindingRevision,binding.providerAccount,binding.credentialGeneration,binding.transportGeneration,candidate.adapterId,profile(candidate.route.v2Capabilities)]);
         const tariff=digest("tariff",evidence.tariff_identity);
         const healthKey=digest("health",[route,revision,binding.providerAccount]);
-        const identity=Object.freeze({snapshotId:selectionIdentity,route,revision,tariff,healthKey,providerAccount:binding.providerAccount,credentialGeneration:binding.credentialGeneration,transportGeneration:binding.transportGeneration,
+        const identity=Object.freeze({snapshotId:selectionIdentity,routeId:candidate.route.evidenceRouteId,route,revision,tariff,healthKey,providerAccount:binding.providerAccount,credentialGeneration:binding.credentialGeneration,transportGeneration:binding.transportGeneration,
           routeRevision:binding.routeRevision,modelId:candidate.route.id,publicModel:candidate.publicModel,protocol:candidate.route.protocol,adapterId:candidate.adapterId,
           configuredFree:catalog.select(candidate.route.id+":free",candidate.route.protocol).includes(candidate.route)});
         // Opaque per-selection handle: JSON output never includes private

@@ -22,5 +22,20 @@ export function createAccountingStore(query) {
     settle: ({scope,operationHash,attempt,quoteDigest,receiptHash,providerNano,chargeNano,state}) =>
       one(V2_SQL.settle,
         [scope,operationHash,attempt,quoteDigest,receiptHash,providerNano,chargeNano,state]),
+    claimProviderBound: ({scope,operationHash,attempt,quoteDigest,quote:q,expectedKeyId,nativeModel}) =>
+      one(V2_SQL.claimProviderBound,
+        [scope,operationHash,attempt,quoteDigest,q.authority,q.route,q.revision,q.tariff,q.requestDigest,q.mode,q.maxProviderNano,q.maxChargeNano,q.providerAccount,expectedKeyId,nativeModel]),
+    grantProviderBound: ({scope,operationHash,attempt,quoteDigest}) =>
+      one(V2_SQL.grantProviderBound,[scope,operationHash,attempt,quoteDigest]),
+    bindProviderRequest: ({scope,operationHash,attempt,quoteDigest,authority,providerAccount,expectedKeyId,providerRequestId}) =>
+      one(V2_SQL.bindProviderRequest,[scope,operationHash,attempt,quoteDigest,authority,providerAccount,expectedKeyId,providerRequestId]),
+    async lookupProviderRequest({scope,operationHash,attempt,quoteDigest}) {
+      const rows=await query(V2_SQL.lookupProviderRequest,[scope,operationHash,attempt,quoteDigest]);
+      if (!Array.isArray(rows) || rows.length>1) throw Error("accounting_unconfirmed");
+      return rows[0]??null;
+    },
+    settleProviderBound: ({scope,operationHash,attempt,quoteDigest,providerAccount,expectedKeyId,providerRequestId,nativeModel,receiptHash,providerNano,chargeNano,state,route,revision,tariff,requestDigest}) =>
+      one(V2_SQL.settleProviderBound,[scope,operationHash,attempt,quoteDigest,"conifer",providerAccount,expectedKeyId,providerRequestId,nativeModel,receiptHash,providerNano,chargeNano,state,route,revision,tariff,requestDigest]),
+
   });
 }

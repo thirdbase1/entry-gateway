@@ -57,3 +57,36 @@ observations are advisory only. The native runtime now also bounds the await
 of the trusted inference authentication callback. A full weighted memory gate
 requires ownership of parsing, every abandoned callback and the actual sink
 terminal; this patch does not claim or enable that protection.
+
+### Staged Conifer named prepaid lane
+
+The native runtime can only select the separately issued Conifer named-model
+prepaid contract, never a generic adapter on its canonical gateway host.
+It supports the deliberately narrow OpenAI Chat same-wire text lane, fixed
+HTTPS endpoint, exact published route/credential/transport generation, and
+operator-attested prepaid exclusivity (own-provider keys and routing disabled).
+No generic provider amount guarantee follows from this contract. The operator
+must independently establish the cap and funding policy for the exact key
+and named model before enrollment.
+
+The existing operation fence and account/customer accounting hold both
+precede the provider-bound dispatch grant. The actual POST carries the
+exact reserved max-cost nanousd header and the issued attempt UUID as its
+Idempotency-Key. A provider response must carry the exact authenticated
+request/model correlation; the binding SQL commit must be acknowledged
+before any native content can leave the runtime. One bounded read-only GET
+fetches the official posted receipt. Verification requires exact persisted
+scope, attempt, quote, provider account, expected key and request identity,
+a receipt object issued by the private parser, and a nonestimated completed
+prepaid pass-through debit. The bound settlement is separate from generic
+settlement; there is no replay, alternate route or zero-cost inference after a
+grant. Native completion stays behind the existing terminal SSE/JSON fence.
+
+A missing, delayed, partial, estimated, incompatible, zero/uncertain or
+unverified receipt retains the existing hold; a timed-out GET or ambiguous
+binding is not authorization to retry inference. No upstream cost, key or
+receipt identifiers are published to clients. This remains disabled unless
+the dedicated migration, restricted database role, exact private publication,
+independent funding/key attestation and Worker bootstrap are installed and
+tested. The fixture only uses loopback HTTP and disposable PostgreSQL, never
+a live provider or customer account.
