@@ -15,7 +15,7 @@ export function fixturePublication(){
 export async function loadFixtureAuthority({authorityId:requested,commitmentKeyId:requestedKeyId}){
  if(requested!==authorityId||requestedKeyId!==commitmentKeyId)throw Error("fixture identity mismatch");
  const receipts=new WeakSet();
- return {authorityId,commitmentKeyId,enrollments:[{credentialHash:hash(inferenceKey),scope}],loadPublishedInput:async()=>fixturePublication(),requestBounds:()=>({inputTokenUpperBound:20,maxOutputTokens:10}),
+ return {authorityId,commitmentKeyId,cohort:{scope,providerAccount:account},enrollments:[{credentialHash:hash(inferenceKey),scope}],loadPublishedInput:async()=>fixturePublication(),requestBounds:()=>({inputTokenUpperBound:20,maxOutputTokens:10}),
   resolveContract:async identity=>({route:identity.route,revision:identity.revision,tariff:identity.tariff,providerAccount:account,credentialGeneration,transportGeneration,adapterId:identity.adapterId,protocol:identity.protocol,authority:"fixture-contract",
    quotePrepared:({requestDigest})=>({requestDigest,maxProviderNano:"10",maxChargeNano:"20"}),
    extractReceipt({headers,context}){if(headers.get("x-fixture-receipt")!=="synthetic-verified")return null;const receipt={authority:"fixture-contract",attempt:context.attempt,operationHash:context.operationHash,quoteDigest:context.quote.quoteDigest,receiptId:context.attempt,state:"succeeded",providerNano:"3",chargeNano:"5"};receipts.add(receipt);return receipt;},

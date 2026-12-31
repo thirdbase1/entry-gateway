@@ -51,7 +51,7 @@ The root has only these fields:
 - `enrollments`: up to 256 exact records `credentialHash` and `scope`, both
   64-hex. The digest identifies an existing independently verified inference
   bearer; the scope is its operator-enrolled canonical SQL budget identity.
-  No raw bearer or user-provided scope is accepted.
+  No raw bearer or user-provided scope is accepted. The isolated deployment permits exactly one canonical scope across all enrolled bearer digests (rotated keys may share it), and exactly one provider account across native bindings. Startup compares these against the database role cohort before commitment/provider secret access.
 - `routes`: up to 32 exact existing admin draft route records, including stable
   route UUID, logical model ID, binding ID, protocol, enabled, priority,
   weight, `v2Capabilities` and configured flat rates.
@@ -120,7 +120,7 @@ here.
 ### Secure provisioning sequence (not performed)
 
 1. Provision the dedicated v2 restricted Neon role/ledger, role-side statement
-   and lock timeouts, migrations 0006–0014, explicit publication head and
+   and lock timeouts, migrations 0006–0016, explicit publication head and
    commitment key-check, customer scope caps, provider account caps, unresolved
    operation cap and fresh provider availability. No migration is run by the
    Worker bootstrap.

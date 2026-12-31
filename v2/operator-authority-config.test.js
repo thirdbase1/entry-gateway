@@ -31,7 +31,7 @@ test("actual compiler and branded Conifer contract, exact dedicated secret read 
 });
 test("malformed, mismatched or legacy configuration fails closed before any provider secret read",async()=>{
  let reads=0;
- const cases=[c=>c.authorityId="f".repeat(64),c=>c.commitmentKeyId="f".repeat(64),c=>c.enrollments=[],c=>c.enrollments.push(c.enrollments[0]),c=>c.contracts[0].contractId="legacy-provider",c=>c.contracts[0].profile.prepaidOnlyWitness.ownProviderKeysDisabled=false,c=>c.contracts[0].profile.expectedKeyId="fake",c=>c.bindings[0].nativeRoutes[0].upstreamApiKeyEnv="OLD_PROVIDER_KEY",c=>c.bindings[0].nativeRoutes[0].upstreamApiKeyEnv="GATEWAY_V2_PROVIDER_SECRET_OTHER",c=>c.bindings[0].nativeRoutes[0].upstreamBaseURL="https://different.invalid/v1",c=>c.requestBounds.profile.models[0].inputTokenUpperBound=101,c=>c.contracts[0].profile.rawKey="fixture-forbidden",c=>c.bindings[0].nativeRoutes.push({...c.bindings[0].nativeRoutes[0],routeId:"12345678-1234-1234-1234-123456789abd"})];
+ const cases=[c=>c.authorityId="f".repeat(64),c=>c.commitmentKeyId="f".repeat(64),c=>c.enrollments=[],c=>c.enrollments.push(c.enrollments[0]),c=>c.enrollments.push({credentialHash:"f".repeat(64),scope:"a".repeat(64)}),c=>c.bindings.push({...structuredClone(c.bindings[0]),bindingId:"different-account",providerAccount:"f".repeat(64),nativeRoutes:[]}),c=>c.contracts[0].contractId="legacy-provider",c=>c.contracts[0].profile.prepaidOnlyWitness.ownProviderKeysDisabled=false,c=>c.contracts[0].profile.expectedKeyId="fake",c=>c.bindings[0].nativeRoutes[0].upstreamApiKeyEnv="OLD_PROVIDER_KEY",c=>c.bindings[0].nativeRoutes[0].upstreamApiKeyEnv="GATEWAY_V2_PROVIDER_SECRET_OTHER",c=>c.bindings[0].nativeRoutes[0].upstreamBaseURL="https://different.invalid/v1",c=>c.requestBounds.profile.models[0].inputTokenUpperBound=101,c=>c.contracts[0].profile.rawKey="fixture-forbidden",c=>c.bindings[0].nativeRoutes.push({...c.bindings[0].nativeRoutes[0],routeId:"12345678-1234-1234-1234-123456789abd"})];
  for(const alter of cases){const c=operatorConfig();alter(c);await assert.rejects(load({...configBindings(c,{chunked:true}),get [credentialRef](){reads++;return providerKey;}}),/invalid_operator_authority_config/);}
  const mixed=configBindings(operatorConfig(),{chunked:true});mixed.GATEWAY_V2_AUTHORITY_CONFIG_JSON="{}";await assert.rejects(load(mixed),/invalid_operator_authority_config/);
  const broken=configBindings(operatorConfig(),{chunked:true});broken.GATEWAY_V2_AUTHORITY_PART_01+=" ";await assert.rejects(load(broken),/invalid_operator_authority_config/);
@@ -40,7 +40,7 @@ test("malformed, mismatched or legacy configuration fails closed before any prov
 
 
 test("manifest reads only explicitly counted UTF-8 chunks and retains all scoped enrollments",async()=>{
- const c=operatorConfig();for(let i=0;i<12;i++)c.enrollments.push({credentialHash:i.toString(16).padStart(64,"0"),scope:"a".repeat(64)});
+ const c=operatorConfig();for(let i=0;i<12;i++)c.enrollments.push({credentialHash:i.toString(16).padStart(64,"0"),scope:c.enrollments[0].scope});
  const vars=configBindings(c,{chunked:true}),manifest=JSON.parse(vars.GATEWAY_V2_AUTHORITY_CONFIG_MANIFEST_JSON);assert.ok(manifest.chunks>1);
  Object.defineProperty(vars,"GATEWAY_V2_AUTHORITY_PART_"+String(manifest.chunks+1).padStart(2,"0"),{get(){throw Error("undeclared chunk must not be read");}});
  assert.equal((await load(vars)).enrollments.length,13);

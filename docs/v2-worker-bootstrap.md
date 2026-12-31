@@ -24,10 +24,11 @@ missing or mismatched credential bindings fail closed. Never derive authority
 from legacy route JSON, public HTTP input, metrics credentials or arbitrary
 remote code.
 
-The Worker requires these explicitly configured bindings before installation:
+The Worker requires these explicitly configured bindings before installation. Its isolated database runtime role must read back one exact authority/scope/account cohort; an operator source with a different or multiple canonical scopes/accounts is rejected before commitment/provider secret read or runtime installation:
 
 - `GATEWAY_V2_RUNTIME_ENABLED=1` and `GATEWAY_V2_DATABASE_ENABLED=1`.
-- `GATEWAY_V2_DATABASE_URL`: a dedicated restricted Neon role on the staged
+- `GATEWAY_V2_DATABASE_ROLE_MODE=isolated-conifer-runtime-v1` required; no generic or fixture invoker mode is accepted by the production Worker.
+- `GATEWAY_V2_DATABASE_URL`: a dedicated restricted Neon runtime login `gw_v2_runtime` on the staged
   v2 ledger, not the legacy metrics connection. See the [database executor](v2-database-executor.md)
   for timeout/role prerequisites.
 - `GATEWAY_V2_PUBLICATION_AUTHORITY_ID` and

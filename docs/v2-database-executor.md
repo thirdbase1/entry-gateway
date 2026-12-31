@@ -7,10 +7,10 @@ The separate dormant v2 executor uses the same driver but never reuses its URL,
 role, in-memory fallback, or cached spend estimate.
 
 `createV2DatabaseExecutorFromBindings(env)` returns null without reading the
-dedicated URL unless `GATEWAY_V2_DATABASE_ENABLED=1` is explicitly set. The
+dedicated URL unless `GATEWAY_V2_DATABASE_ENABLED=1` is explicitly set. With the database gate enabled it requires `GATEWAY_V2_DATABASE_ROLE_MODE=isolated-conifer-runtime-v1` before reading the URL; the URI must name `gw_v2_runtime` on a reviewed Neon endpoint. It never selects the invoker transport through bindings. The
 operator must provision `GATEWAY_V2_DATABASE_URL` for a dedicated restricted
 v2 PostgreSQL role and the staged schema, separate from the metrics credential.
-An exact duplicate metrics URL is rejected; distinct URL strings alone are
+The role-specific facade and separate publisher/reconciler modes are described in [isolated role facade](v2-isolated-role-facade.md). An exact duplicate metrics URL is rejected; distinct URL strings alone are
 not proof of independent role grants. Optional query timeout is
 `GATEWAY_V2_DATABASE_QUERY_TIMEOUT_MS` (100–10,000 ms, default 3,000), and
 per-executor in-flight limit is `GATEWAY_V2_DATABASE_MAX_INFLIGHT` (1–4, default

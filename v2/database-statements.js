@@ -1,9 +1,16 @@
 // Static internal statement vocabulary; no caller-controlled SQL fragments.
 export const V2_SQL=Object.freeze({
+  runtimeCohort: "SELECT * FROM gw_v2_api.runtime_cohort()",
   claim: "SELECT public.gw_v2_claim($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::bigint,$12::bigint,$13) AS result",
   grant: "SELECT public.gw_v2_grant_dispatch($1,$2,$3::uuid,$4) AS result",
   lookup: "SELECT attempt::text, quote_digest AS \"quoteDigest\",state,dispatch_granted AS \"dispatchGranted\" FROM public.gw_v2_operations WHERE scope=$1 AND operation_hash=$2 AND quote_digest=$3",
   settle: "SELECT public.gw_v2_settle($1,$2,$3::uuid,$4,$5,$6::bigint,$7::bigint,$8) AS result",
+  claimReconcilableProviderBound: "SELECT public.gw_v2_claim_conifer_reconcilable($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::bigint,$12::bigint,$13,$14,$15,$16,$17) AS result",
+  grantReconcilableProviderBound: "SELECT public.gw_v2_grant_conifer_reconcilable($1,$2,$3::uuid,$4,$5,$6) AS result",
+  bindReconcilableProviderRequest: "SELECT public.gw_v2_bind_conifer_reconcilable($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10) AS result",
+  lookupReconcilableProviderRequest: "SELECT provider_request_id,authority,provider_account,expected_key_id FROM public.gw_v2_lookup_conifer_reconcilable_request($1,$2,$3::uuid,$4,$5,$6)",
+  settleReconcilableProviderBound: "SELECT public.gw_v2_settle_conifer_reconcilable($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::bigint,$12::bigint,$13,$14,$15,$16,$17,$18,$19) AS result",
+  lookupConiferReconciliation: "SELECT * FROM public.gw_v2_lookup_conifer_reconciliation($1,$2,$3::uuid,$4)",
   claimProviderBound: "SELECT public.gw_v2_claim_conifer_bound($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::bigint,$12::bigint,$13,$14,$15) AS result",
   grantProviderBound: "SELECT public.gw_v2_grant_conifer_bound($1,$2,$3::uuid,$4) AS result",
   bindProviderRequest: "SELECT public.gw_v2_bind_conifer_request($1,$2,$3::uuid,$4,$5,$6,$7,$8) AS result",

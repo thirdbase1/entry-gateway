@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { neonConfig } from "@neondatabase/serverless";
 import { V2_SQL } from "./database-statements.js";
-import { createV2DatabaseExecutorFromBindings } from "./database-executor.js";
+import { createV2FixtureDatabaseExecutor } from "./database-executor.js";
 import { createAccountingStore } from "./accounting-store.js";
 import { createDurableLogicalOperationFence } from "./server-admission-authority.js";
 import { createDurableRoutePublicationAuthority,publicationCommitmentKeyCheck } from "./durable-route-publication.js";
@@ -51,7 +51,7 @@ test("actual Neon HTTP query shape to explicitly disposable local PostgreSQL, no
   const endpoint=`http://127.0.0.1:${server.address().port}/sql`;
   neonConfig.fetchEndpoint=endpoint;
   neonConfig.fetchFunction=(url,opts)=>{assert.equal(url,endpoint);return fetch(url,opts);};
-  const db=createV2DatabaseExecutorFromBindings({GATEWAY_V2_DATABASE_ENABLED:"1",GATEWAY_V2_DATABASE_URL:fakeUrl});
+  const db=createV2FixtureDatabaseExecutor({enabled:true,connectionString:fakeUrl});
   const scope=hash("customer"),account=hash("provider"),authority=hash("publication"),keyId=hash("commitment-id"),key=Buffer.alloc(32,1);
   await sql`INSERT INTO gw_v2_provider_accounts(account,provider_cap) VALUES(${account},100)`;
   await sql`SELECT gw_v2_set_provider_availability(${account},0,'available',clock_timestamp()+interval '10 min')`;

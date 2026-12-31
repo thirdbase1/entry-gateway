@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { neonConfig } from "@neondatabase/serverless";
-import { createV2DatabaseExecutor } from "./database-executor.js";
+import { createV2FixtureDatabaseExecutor } from "./database-executor.js";
 import { createAccountingStore } from "./accounting-store.js";
 import { V2_SQL } from "./database-statements.js";
 
@@ -33,7 +33,7 @@ test("actual pinned Neon HTTP executor and store allow exactly the new narrow pr
      sent.push(JSON.parse(options.body));
      return fixtureResponse.clone();
    };
-   const db=createV2DatabaseExecutor({enabled:true,connectionString:"postgresql://fixture:fixture@fixture.neon.tech/fixture"});
+   const db=createV2FixtureDatabaseExecutor({enabled:true,connectionString:"postgresql://fixture:fixture@fixture.neon.tech/fixture"});
    const store=createAccountingStore(db.query);
    fixtureResponse=scalar(attempt);
    assert.equal(await store.claimProviderBound(ctx),attempt);
