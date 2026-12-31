@@ -1,4 +1,5 @@
 import express from "express";
+import { createLocalIngress as createNativeIngress, OUTPUT_CAP as NATIVE_INGRESS_OUTPUT_CAP, authenticateIngress, closeRejectedIngressInput } from "./v2/local-ingress-adapter.js";
 import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import {
@@ -183,6 +184,50 @@ function workersBodyParser() {
     });
   };
 }
+// Actual opted-in native v2 path owns an envelope before any body parser.
+// The legacy registry fixture and v1 parser remain independent. A failed
+// or disabled native authority must never fall through to the v1 handler.
+let nativeIngress = null, nativeIngressSettings = null;
+function nativeIngressConfig(){
+  if(nativeIngressSettings)return nativeIngressSettings;
+  const maxLeases=Number(process.env.GATEWAY_V2_NATIVE_INGRESS_MAX_LEASES??8);
+  const readMs=Number(process.env.GATEWAY_V2_NATIVE_INGRESS_READ_MS??10000);
+  const responseBudgetBytes=Number(process.env.GATEWAY_V2_NATIVE_INGRESS_RESPONSE_BYTES??NATIVE_INGRESS_OUTPUT_CAP);
+  if(!Number.isSafeInteger(maxLeases)||maxLeases<1||maxLeases>(IS_WORKERS?16:64)||
+    !Number.isSafeInteger(readMs)||readMs<100||readMs>10000||
+    !Number.isSafeInteger(responseBudgetBytes)||responseBudgetBytes<1024||responseBudgetBytes>32*1024*1024)
+      throw Error("invalid_native_ingress_envelope");
+  // The same settings are frozen for installation and admission. A Worker
+  // cannot accidentally allocate an oversized weighted envelope estimate.
+  return nativeIngressSettings=Object.freeze({maxLeases,readMs,responseBudgetBytes,
+    maxEnvelopeBytes:IS_WORKERS?32*1024*1024:Number.MAX_SAFE_INTEGER});
+}
+export const nativeIngressSnapshot = () => nativeIngress?.snapshot() ?? null;
+const nativePaths=["/v1/chat/completions","/v1/responses","/v1/messages","/v1beta/models/:modelAction"];
+const nativeUnavailable=res=>res.status(503).json({error:{type:"ServiceUnavailableError",message:"No verified native route is available."}});
+app.post(nativePaths,(req,res,next)=>{
+  if(!v2RuntimeEnabled())return next();
+  const holdWork=IS_WORKERS?work=>{if(cloudflareWaitUntil)cloudflareWaitUntil(work);}:undefined;
+  // Invalid credentials are refused before even private ingress settings
+  // are parsed. Existing auth/rate accounting occurs exactly once.
+  applyCorsHeaders(req,res);
+  if(!authenticateIngress(req,res,auth,{holdWork}))return;
+  try {
+    if(!nativeIngress){
+      nativeIngress=createNativeIngress({...nativeIngressConfig(),
+        guards:()=>[concurrencyGuard,spendLimitGuard,bodySizeGuard],
+        handle:(req,res)=>routeNative(req,res,undefined,true),
+        headers:()=>{},capacityMessage:"Gateway instance is at capacity. Retry shortly.",
+        closeRejectedInput:true,hideInternalErrors:true,
+        holdWork,
+      });
+    }
+    return nativeIngress.middleware(req,res,next);
+  } catch {
+    if(!res.headersSent&&!res.destroyed)nativeUnavailable(res);
+    closeRejectedIngressInput(req,res,{holdWork});
+  }
+});
 if (localIngressModule) {
   localIngress = localIngressModule.createLocalIngress({
     maxLeases: Number(process.env.GATEWAY_V2_LOCAL_INGRESS_MAX_LEASES ?? 64),
@@ -2680,11 +2725,14 @@ export async function installGatewayV2NativeRuntime(config) {
   if (!v2RuntimeEnabled()) return false;
   if (stagedNativeHandler||stagedNativeInstalling) throw Error("v2_runtime_already_installed");
   if(!upstreamHostAllowlist().size)throw Error("v2_runtime_requires_upstream_allowlist");
+  const ingress=nativeIngressConfig();
+  const responseLimit=config.maxResponseBytes??ingress.responseBudgetBytes;
+  if(responseLimit>ingress.responseBudgetBytes)throw Error("v2_response_exceeds_ingress_envelope");
   stagedNativeInstalling=true;
   try {
   const {createV2NativeRuntime}=await import("./v2/native-runtime.js");
   const {createV2NativeHttpHandler}=await import("./v2/native-http.js");
-  const runtime=createV2NativeRuntime({...config,enabled:true,
+  const runtime=createV2NativeRuntime({...config,enabled:true,maxResponseBytes:responseLimit,
     verifyInferenceBearer:async supplied=>inHashSet(keyHashes(),supplied),
     allowUpstream:url=>isHttpUpstream(url)&&upstreamHostAllowed(url),readUsage:usageOf,mergeUsage});
   stagedNativeHandler=createV2NativeHttpHandler({runtime,deadlineAt:gatewayDeadlineAt,
@@ -2698,15 +2746,18 @@ export async function installGatewayV2NativeRuntime(config) {
   return true;
   } finally {stagedNativeInstalling=false;}
 }
-const routeNative=async(req,res,next)=>{
-  if(!v2RuntimeEnabled())return handle(req,res,next);
-  const refused=()=>res.status(503).json({error:{type:"ServiceUnavailableError",message:"No verified native route is available."}});
+const routeNative=async(req,res,next,admittedNative=false)=>{
+  if(!v2RuntimeEnabled())return admittedNative?nativeUnavailable(res):handle(req,res,next);
+  // An enable transition after the legacy parser is not an admitted v2
+  // envelope. Refuse rather than parse or dispatch outside its accounting.
+  if(!admittedNative)return nativeUnavailable(res);
+  const refused=()=>nativeUnavailable(res);
   // Runs only after the existing auth, concurrency, spend and body guards.
   // Never initialize trusted authorities or read dedicated bindings for an
   // unauthenticated request. Check the hook's state even if a late/uncertain
   // installer created a handler; ambiguous installation cannot reopen it.
   if(workerV2Bootstrap){
-    try{if(req.aborted||res.destroyed)return;if(await workerV2Bootstrap.ensure({waitUntil:cloudflareWaitUntil})!=="installed")return res.destroyed?undefined:refused();}
+    try{if(req.aborted||res.destroyed)return;if(await workerV2Bootstrap.ensure({waitUntil:cloudflareWaitUntil,cleanup:res.locals.v2IngressCleanup})!=="installed")return res.destroyed?undefined:refused();}
     catch{return res.destroyed?undefined:refused();}
   }
   if(req.aborted||res.destroyed)return;

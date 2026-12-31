@@ -39,7 +39,7 @@ export function createV2NativeHttpHandler({runtime,resolveNativeContext,deadline
       const native=resolveNativeContext(req);
       const result=await runtime.run({authorization:req.get("authorization"),operationId:req.get("idempotency-key"),
         protocol:native.protocol,nativeContext:{model:native.model,action:native.action,fallbackAllowed:req.get("x-entry-provider-fallback")==="1"},
-        request:req.body,deadline,signal:controller.signal,sink});
+        request:req.body,deadline,signal:controller.signal,sink,cleanup:res.locals?.v2IngressCleanup});
       if(res.destroyed)return;
       if(result.status==="succeeded"&&!controller.signal.aborted){
         if(committed){res.end();return;}

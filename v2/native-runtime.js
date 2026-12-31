@@ -72,23 +72,23 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
     !Number.isSafeInteger(maxResponseBytes)||maxResponseBytes<1024||maxResponseBytes>32*1024*1024||!Number.isSafeInteger(maxCallbackMs)||maxCallbackMs<50||maxCallbackMs>30000||
     !Number.isSafeInteger(maxProviderHeaderMs)||maxProviderHeaderMs<50||maxProviderHeaderMs>285000||!Number.isSafeInteger(maxPendingCallbacks)||maxPendingCallbacks<8||maxPendingCallbacks>1024)throw Error("invalid_v2_runtime_authority");
   const bounded=createCallbackAwait(maxPendingCallbacks,maxCallbackMs);
-  // Accounting callbacks use independent bounded deadlines; client abort
-  // does not manufacture a missing durable acknowledgement or zero receipt.
-  const boundedQuery=(text,args)=>bounded(()=>query(text,args));
-  const durable=createAccountingStore(boundedQuery),fence=createDurableLogicalOperationFence(boundedQuery);
   const policy=createProviderHealthPolicy(),health=new Map();
-  const admission=createServerAdmissionAuthority({enrollments,verifyInferenceBearer:token=>bounded(()=>verifyInferenceBearer(token)),runAuthorized:async context=>{
-    const {scope,operationId,protocol,request,deadline,signal,sink,nativeContext}=context;
+  const admission=createServerAdmissionAuthority({enrollments,verifyInferenceBearer:(token,cleanup)=>bounded(()=>verifyInferenceBearer(token),{tracker:cleanup}),runAuthorized:async context=>{
+    const {scope,operationId,protocol,request,deadline,signal,sink,nativeContext,cleanup}=context;
+    // Independent bounded SQL deadlines retain the actual callback in this
+    // request's envelope, even after the client disconnects.
+    const boundedQuery=(text,args)=>bounded(()=>query(text,args,{cleanup}),{tracker:cleanup});
+    const durable=createAccountingStore(boundedQuery),fence=createDurableLogicalOperationFence(boundedQuery);
     if(!nativeContext||!signal||signal.aborted||now()>=deadline)return unavailable;
     if(Buffer.byteLength(JSON.stringify(request))>256*1024)return {status:"invalid_request"};
     // Restore the exact durable head per admission. A freshly constructed
     // local witness not positively confirmed by SQL cannot enter runtime.
-    const input=await bounded(loadPublishedInput,{signal});
-    const confirmed=await bounded(()=>createDurableRoutePublicationAuthority({...publicationAuthority,query:boundedQuery}).restore(input),{signal});
+    const input=await bounded(loadPublishedInput,{signal,tracker:cleanup});
+    const confirmed=await bounded(()=>createDurableRoutePublicationAuthority({...publicationAuthority,query:boundedQuery}).restore(input),{signal,tracker:cleanup});
     if(!confirmed.ok)return unavailable;
     const table=compileTrustedRouteTable({principal:input.principal,publicationWitness:confirmed.publicationWitness});
     if(!table.ok||signal?.aborted||now()>=deadline)return unavailable;
-    const bound=await bounded(()=>requestBounds({request,protocol,model:nativeContext.model}),{signal});
+    const bound=await bounded(()=>requestBounds({request,protocol,model:nativeContext.model}),{signal,tracker:cleanup});
     const mode=/:free$/i.test(nativeContext.model)?"free":"paid";
     const nativeIntent=Object.freeze({model:nativeContext.model,protocol,action:nativeContext.action});
     const selection=table.select({model:nativeContext.model,protocol,action:nativeContext.action??undefined,body:request,
@@ -98,7 +98,7 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
     for(const handle of selection.candidates.slice(0,nativeContext.fallbackAllowed?8:1)){
       const id=table.inspect(handle),prepared=table.prepare(handle,request);
       if(!id||!prepared.ok)return unavailable;
-      const contract=await bounded(()=>resolveContract(id),{signal});
+      const contract=await bounded(()=>resolveContract(id),{signal,tracker:cleanup});
       // Conifer is a distinct provider-bound lane; arbitrary ordinary
       // receipt callbacks cannot bypass its authenticated correlation.
       const conifer=contract?.authority==="conifer";
@@ -110,7 +110,7 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
       if(!health.has(id.healthKey))health.set(id.healthKey,createRouteHealth(id.healthKey,id.credentialGeneration));
       const candidate={snapshotId:id.snapshotId,modelId:id.modelId,protocol:id.protocol,routeKey:id.healthKey,routeRevision:id.routeRevision,
         routeAuthorityId:id.credentialGeneration,eligible:true,budgetAuthorized:true,configuredFree:id.configuredFree,health:health.get(id.healthKey)};
-      eligible.push({handle,id,prepared,enrolled,candidate,conifer,boundRequestId:null,cleanup:cleanupTracker(),lease:null,settled:false,invoked:false,terminalTail:[],streamCompleted:false});
+      eligible.push({handle,id,prepared,enrolled,candidate,conifer,boundRequestId:null,cleanup:cleanupTracker(cleanup),lease:null,settled:false,invoked:false,terminalTail:[],streamCompleted:false});
     }
     if(!eligible.length||eligible.some(r=>r.id.modelId!==eligible[0].id.modelId))return unavailable;
     const common={requestKey:operationId,snapshotId:table.snapshotId,modelId:eligible[0].id.modelId,protocol,freeOnly:mode==="free",

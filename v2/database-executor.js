@@ -149,7 +149,8 @@ export function createV2DatabaseExecutor({enabled,connectionString,timeoutMs=300
   let sql;
   try{sql=neon(connectionString);}catch{throw unavailable();}
   let inflight=0;
-  async function query(statement,args){
+  async function query(statement,args,{cleanup}={}){
+    if(cleanup!==undefined&&typeof cleanup?.track!=="function")throw invalid();
     const params=parameters(statement,args);
     if(inflight>=maxInflight)throw unavailable();
     inflight++;
@@ -164,6 +165,9 @@ export function createV2DatabaseExecutor({enabled,connectionString,timeoutMs=300
       if(JSON.stringify(checked).length>MAX_RESULT||Date.now()>=deadline)throw unavailable();
       return checked;
     },()=>{throw unavailable();}).finally(()=>{inflight--;clearTimeout(timer);});
+    // A caller's ingress envelope must retain the actual underlying I/O,
+    // not merely this timeout-racing query Promise.
+    cleanup?.track(work);
     try{return await Promise.race([work,timedOut]);}catch{throw unavailable();}
   }
   return Object.freeze({query});
