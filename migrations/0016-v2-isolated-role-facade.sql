@@ -4,12 +4,26 @@ BEGIN;
 SET LOCAL search_path=pg_catalog;
 DO $check$
 DECLARE n name; r pg_roles%ROWTYPE;
+ managed boolean:=coalesce(current_setting('gw_v2.managed_bootstrap_admin',true),'')<>'';
+ admin_oid oid:=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=session_user);
 BEGIN
+ -- Managed mode is explicit and restricted to the actual database-owning
+ -- session principal. A caller cannot enable it solely via the custom GUC.
+ IF managed AND (current_setting('server_version_num')::integer<160000 OR current_user<>session_user
+   OR current_setting('gw_v2.managed_bootstrap_admin',true)<>session_user
+   OR session_user IN ('gw_v2_ledger_owner','gw_v2_runtime','gw_v2_publisher','gw_v2_reconciler')
+   OR NOT EXISTS(SELECT 1 FROM pg_catalog.pg_database WHERE datname=current_database() AND datdba=admin_oid)
+   OR EXISTS(SELECT 1 FROM pg_catalog.pg_roles WHERE oid=admin_oid AND rolsuper))
+ THEN RAISE EXCEPTION 'unsafe managed bootstrap administrator'; END IF;
  FOREACH n IN ARRAY ARRAY['gw_v2_ledger_owner','gw_v2_runtime','gw_v2_publisher','gw_v2_reconciler']::name[] LOOP
   SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname=n;
   IF NOT FOUND OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
    OR r.rolcanlogin IS DISTINCT FROM (n<>'gw_v2_ledger_owner')
-   OR EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members WHERE member=r.oid OR roleid=r.oid)
+   OR EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members m
+     WHERE (m.member=r.oid OR m.roleid=r.oid) AND NOT
+       (managed AND m.roleid=r.oid AND m.member=admin_oid AND m.admin_option AND (pg_catalog.to_jsonb(m)->>'inherit_option')::boolean IS FALSE AND (pg_catalog.to_jsonb(m)->>'set_option')::boolean IS FALSE
+        AND EXISTS(SELECT 1 FROM pg_catalog.pg_roles grantor WHERE grantor.oid=m.grantor AND grantor.rolsuper)))
+   OR (managed AND (SELECT count(*) FROM pg_catalog.pg_auth_members m WHERE m.roleid=r.oid AND m.member=admin_oid)<>1)
    OR pg_catalog.has_schema_privilege(n,'public','CREATE')
    OR pg_catalog.has_database_privilege(n,current_database(),'CREATE')
    OR pg_catalog.has_database_privilege(n,current_database(),'TEMP')
@@ -32,6 +46,16 @@ BEGIN
  THEN RAISE EXCEPTION 'untrusted public schema creation must be disabled'; END IF;
 END;
 $check$;
+ -- Only the already-authorized creator can grant this membership to itself.
+ -- All privileges are transactional; no application principal gains membership.
+ DO $managed_open$
+ BEGIN
+  IF coalesce(current_setting('gw_v2.managed_bootstrap_admin',true),'')<>'' THEN
+   EXECUTE format('GRANT gw_v2_ledger_owner TO %I WITH INHERIT TRUE, SET TRUE, ADMIN FALSE GRANTED BY %I',session_user,session_user);
+   GRANT CREATE ON SCHEMA public TO gw_v2_ledger_owner;
+  END IF;
+ END;
+ $managed_open$;
 CREATE SCHEMA gw_v2_api AUTHORIZATION gw_v2_ledger_owner;
 REVOKE ALL ON SCHEMA gw_v2_api FROM PUBLIC;
 GRANT USAGE ON SCHEMA gw_v2_api TO gw_v2_runtime,gw_v2_publisher,gw_v2_reconciler;
@@ -181,6 +205,34 @@ $f$;
 ALTER FUNCTION gw_v2_api.runtime_cohort() OWNER TO gw_v2_ledger_owner;
 REVOKE ALL ON FUNCTION gw_v2_api.runtime_cohort() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION gw_v2_api.runtime_cohort() TO gw_v2_runtime;
+-- Close the temporary owner privilege before proving the final role and ACL
+-- state. The original creator-only admin grants (by a true superuser) remain
+-- non-inheriting and cannot be removed by a managed PostgreSQL administrator.
+DO $managed_close$
+DECLARE n name; r pg_roles%ROWTYPE;
+ managed boolean:=coalesce(current_setting('gw_v2.managed_bootstrap_admin',true),'')<>'';
+ admin_oid oid:=(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=session_user);
+BEGIN
+ IF managed THEN
+  REVOKE CREATE ON SCHEMA public FROM gw_v2_ledger_owner;
+  EXECUTE format('REVOKE gw_v2_ledger_owner FROM %I GRANTED BY %I',session_user,session_user);
+ END IF;
+ FOREACH n IN ARRAY ARRAY['gw_v2_ledger_owner','gw_v2_runtime','gw_v2_publisher','gw_v2_reconciler']::name[] LOOP
+  SELECT * INTO r FROM pg_catalog.pg_roles WHERE rolname=n;
+  IF NOT FOUND OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls
+   OR r.rolcanlogin IS DISTINCT FROM (n<>'gw_v2_ledger_owner')
+   OR EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members m
+     WHERE (m.member=r.oid OR m.roleid=r.oid) AND NOT
+       (managed AND m.roleid=r.oid AND m.member=admin_oid AND m.admin_option AND (pg_catalog.to_jsonb(m)->>'inherit_option')::boolean IS FALSE AND (pg_catalog.to_jsonb(m)->>'set_option')::boolean IS FALSE
+        AND EXISTS(SELECT 1 FROM pg_catalog.pg_roles grantor WHERE grantor.oid=m.grantor AND grantor.rolsuper)))
+   OR (managed AND (SELECT count(*) FROM pg_catalog.pg_auth_members m WHERE m.roleid=r.oid AND m.member=admin_oid)<>1)
+   OR pg_catalog.has_schema_privilege(n,'public','CREATE')
+   OR pg_catalog.has_database_privilege(n,current_database(),'CREATE')
+   OR pg_catalog.has_database_privilege(n,current_database(),'TEMP')
+  THEN RAISE EXCEPTION 'unsafe final isolated ledger role: %',n; END IF;
+ END LOOP;
+END;
+$managed_close$;
 -- Unexpected grants to other principals on ledger relations are not
 -- silently inherited: this migration is for a dedicated, clean ledger.
 DO $acl$

@@ -6,7 +6,7 @@ creates login roles nor stores passwords. Only a separately authorized
 operator provisions exactly four DB roles: `gw_v2_ledger_owner` (NOLOGIN),
 `gw_v2_runtime`, `gw_v2_publisher`, `gw_v2_reconciler` (distinct logins).
 All are non-superuser, no role creation/database creation/replication or RLS
-bypass, with no memberships in either direction; no database/schema creation
+bypass. The strict path has no memberships in either direction. The explicit managed bootstrap path described below retains only the trusted creator’s automatic administrative grants; no database/schema creation
 or temporary table privileges. The operator/database owner must remove the
 default PUBLIC TEMP privilege **only on the isolated database**, ensure
 public schema creation is restricted to trusted database/schema ownership, and the database and preexisting ledger object owners are the explicit migration session owner or the dedicated ledger owner,
@@ -69,3 +69,54 @@ connections and rejects unsafe default TEMP privileges/owner role membership,
 direct reads/writes/DDL, an actual preexisting runtime-owned ledger relation, adverse default EXECUTE privileges with transaction rollback, cross-authority publication/restore, cross-scope or
 account operations, generic grants and cap overflow. Synthetic exact
 receipt binding/settlement remains idempotent, and another pre-existing scope stays unchanged. The bounded Neon driver wire is exercised over a loopback fixture proxy to actual distinct PostgreSQL login connections, and actual production-entry Workerd synthetic canary verifies missing mode/wrong role fail closed, default off, successful generation-bound settlement and duplicate refusal.
+
+## Explicit managed PostgreSQL 16+ bootstrap (staged)
+
+The strict migration, which requires zero memberships, can be installed by an
+actual PostgreSQL superuser but not by an ordinary managed role creator.
+PostgreSQL 16+ automatically grants the newly created role back to that
+creator with ADMIN true, SET false and INHERIT false. Only the bootstrap
+superuser can remove that automatic grant. Non-superuser ownership transfers
+also require SET ROLE authority and CREATE in the target schema.
+
+Only a separately authorized, dedicated, clean database owner may choose the
+managed path. The operator must explicitly set the session configuration
+`gw_v2.managed_bootstrap_admin` to the exact database-owning login before
+applying migration 0016, after 0006–0015. This setting is not an authentication
+credential: the migration independently requires that session user and current
+user match the configured database owner; it refuses a superuser in this mode,
+and requires actual PostgreSQL 16+. Each fixed service role must carry exactly
+one automatic creator grant from a real superuser, with ADMIN true, SET false,
+INHERIT false, and no other role memberships in either direction. The roles
+must satisfy the original attribute and privilege checks. A dedicated database
+within an isolated branch must have its PUBLIC TEMP and CREATE privileges
+restricted before proceeding; do not apply this to the shared application DB.
+
+Within the same migration transaction, the trusted creator briefly acquires
+ownership-transfer permissions for the NOLOGIN ledger owner only, transfers
+ownership, revokes the temporary grants, and rechecks every role, exact
+ownership and ACL before committing. The normal strict path is unchanged.
+The retained creator is a trusted administrative principal and can explicitly
+regrant its own role permissions: this is **not** a boundary against that
+administrator. The three application logins have no memberships and must
+never use or share the administrator's credential. Keep the original
+superuser-granted ADMIN-only entries; do not weaken the gate to accept
+unknown grantors, other memberships, SET/INHERIT, or privileged service roles.
+A migration error rolls back both temporary grants and schema changes.
+
+Actual native PostgreSQL 17 tests cover managed creator grants, wrong admin,
+adverse direct memberships, inherited SET, incorrect relation ownership,
+unexpected default ACL and rollback, exact final grants, unbound cohort and
+direct privilege denials on three actual separate role logins. They also
+verify the strict superuser path remains separate. This is a source/local
+database proof, not evidence of a managed Neon deployment or actual operator
+enrollment; the managed provider's role grantor/privilege behavior, dedicated
+operator cohort enrollment and all release gates must still be independently
+verified before activation. Do not provision production credentials or paid
+provider calls as part of these tests.
+
+References: [PostgreSQL role attributes](https://www.postgresql.org/docs/17/role-attributes.html),
+[ALTER FUNCTION](https://www.postgresql.org/docs/17/sql-alterfunction.html),
+[CREATE SCHEMA](https://www.postgresql.org/docs/17/sql-createschema.html),
+[Neon compatibility](https://neon.com/docs/reference/compatibility),
+[Neon database ownership](https://neon.com/docs/import/migrate-from-postgres).
