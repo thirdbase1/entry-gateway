@@ -4,6 +4,22 @@ import { V2_SQL } from "./database-statements.js";
 import { createHmac } from "node:crypto";
 import { createTrustedRoutePublicationAuthority } from "./trusted-route-table.js";
 const DURABLE_AUTHORITIES=new WeakMap();
+// Historical readback evidence only, bound to the exact trusted executor
+// instance and the restore-specific result object. No scope, grant or
+// continuing access authority is established by publication restoration.
+const RESTORED_PUBLICATIONS=new WeakMap();
+export function matchesVerifiedRestoredPublication(value,durableAuthority,expected){
+ const identity=RESTORED_PUBLICATIONS.get(value);
+ if(!identity||identity.durableAuthority!==durableAuthority)return false;
+ try{
+  const fields=["authority","publicationRevision","bindingRevision","snapshotId"];
+  if(!expected||Object.getPrototypeOf(expected)!==Object.prototype||Reflect.ownKeys(expected).length!==fields.length)return false;
+  return fields.every(k=>{
+   const d=Object.getOwnPropertyDescriptor(expected,k);
+   return d&&Object.hasOwn(d,"value")&&d.value===identity[k];
+  });
+ }catch{return false;}
+}
 export function matchesDurableRoutePublicationAuthority(value,authority,commitmentKeyId){
  const identity=DURABLE_AUTHORITIES.get(value);
  return !!identity&&identity.authority===authority&&identity.commitmentKeyId===commitmentKeyId;
@@ -73,7 +89,13 @@ export function createDurableRoutePublicationAuthority({authority,commitmentKeyI
         if(!exactRows(rows))return refuse("publication_unconfirmed");
         const row=rows[0];
         if(row.commitmentKeyId!==commitmentKeyId||row.commitmentKeyCheck!==keyCheck||row.publicationRevision!==String(result.publicationRevision)||row.bindingRevision!==String(result.bindingRevision)||row.snapshotId!==result.snapshotId||!validWitnesses(row.routeWitnesses)||witnessKey(row.routeWitnesses)!==witnessKey(result.routeWitnesses))return refuse("publication_mismatch");
-        return result;
+        // The compiler can return the same cached result for publish and
+        // restore. A distinct frozen return object keeps a prior publish
+        // result from acquiring this restore-only association.
+        const restored=Object.freeze({...result});
+        RESTORED_PUBLICATIONS.set(restored,Object.freeze({durableAuthority:issuedAuthority,authority,
+          publicationRevision:result.publicationRevision,bindingRevision:result.bindingRevision,snapshotId:result.snapshotId}));
+        return restored;
       });
     },
   });
