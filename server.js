@@ -2078,9 +2078,10 @@ async function handle(req, res) {
     return res.status(400).json({ error: { type: "InvalidRequestError", message: "Request body must be a JSON object or text/plain prompt." } });
   }
   const failures = [];
-  // Providers whose routes are known-bad for THIS request (missing secret /
-  // invalid upstream URL) -- deterministic config errors, skip immediately.
-  const brokenProviders = new Set();
+  // Exact pre-dispatch configurations known-bad for THIS request.
+  // Provider labels are not account identities: another route with the same
+  // label can have a different credential reference or endpoint.
+  const brokenRouteConfigs = new Set();
   // Rejection accounting so the final status can distinguish "every route
   // was refused locally by its circuit breaker" (gateway-side: 503) from
   // "we really called upstream and it failed" (502), per the counting rules
@@ -2116,7 +2117,8 @@ async function handle(req, res) {
     }
     const r = available[i];
     const provider = r.provider || r.upstreamApiKeyEnv || "unknown";
-    if (brokenProviders.has(provider)) {
+    const configIdentity = JSON.stringify([r.upstreamApiKeyEnv ?? null, r.upstreamBaseURL]);
+    if (brokenRouteConfigs.has(configIdentity)) {
       failures.push(`${provider}: skipped (known-bad configuration)`);
       otherFailures += 1;
       continue;
@@ -2176,14 +2178,14 @@ async function handle(req, res) {
       // before the try). This handler must NOT re-record them or every failure
       // would count twice against the breaker and metrics. What stays here is
       // only bookkeeping proxy() couldn't do: the client-facing failure line
-      // and marking a known-bad provider to skip its duplicate routes.
+      // and marking the exact known-bad configuration to skip duplicates.
       if (e.configError) {
         // Deterministic config error (missing secret / invalid upstream URL):
         // never counted against the breaker, and the env-var name stays
         // server-side only -- the client-facing list gets a generic line.
         failures.push(`${provider}: configuration error`);
         console.error(JSON.stringify({ type: "upstream_config_error", requestId: id, model, protocol: p, provider, error: e.message }));
-        brokenProviders.add(provider);
+        brokenRouteConfigs.add(configIdentity);
         otherFailures += 1;
       } else {
         failures.push(`${provider}: ${redactUpstreamDetail(e.message)}`);
