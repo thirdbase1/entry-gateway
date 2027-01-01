@@ -4,6 +4,18 @@ import { isConiferNamedPrepaidContract } from "./conifer-named-prepaid-contract.
 import { createV2DatabaseExecutorFromBindings } from "./database-executor.js";
 const token=v=>typeof v==="string"&&v.length===64&&/^[a-f0-9]{64}$/.test(v);
 const unavailable=()=>Error("v2_worker_authority_unavailable");
+// Dormant same-process provenance of the existing successfully verified
+// bootstrap identity only. No grant or current DB attestation follows from
+// this historical initialization evidence. It cannot authorize a request.
+const verifiedCohorts=new WeakMap();
+export function matchesVerifiedWorkerCohort(bootstrap,expected){
+  const verified=verifiedCohorts.get(bootstrap);
+  if(!verified)return false;
+  try{
+    const exact=record(expected,["scope","providerAccount","authority","commitmentKeyId"]);
+    return Object.keys(verified).every(k=>token(exact[k])&&exact[k]===verified[k]);
+  }catch{return false;}
+}
 function record(value,fields){
   if(!value||Object.getPrototypeOf(value)!==Object.prototype||Reflect.ownKeys(value).length!==fields.length)throw unavailable();
   const clean={};
@@ -93,6 +105,10 @@ export function createWorkerV2Bootstrap({bindings,loadAuthority,installRuntime,c
       const key=Buffer.from(keyHex,"hex");
       const installed=await bounded(()=>installRuntime({query:db.query,publicationAuthority:{authority:authorityId,commitmentKeyId:keyId,privateCommitmentKey:key},...source}),timeoutMs,ctx);
       if(installed!==true)throw unavailable();
+      // Both authenticated DB cohort and checked source enrollment were
+      // copied and matched above. The bootstrap object is the opaque
+      // process-local handle; neither scope nor key is exposed externally.
+      verifiedCohorts.set(bootstrap,Object.freeze({...cohort,commitmentKeyId:keyId}));
       state="installed";
     }catch{
       // No repeated or ambiguous installer attempts in this isolate. Even
@@ -101,5 +117,6 @@ export function createWorkerV2Bootstrap({bindings,loadAuthority,installRuntime,c
     }
     return state;
   }
-  return Object.freeze({enabled,ensure});
+  const bootstrap=Object.freeze({enabled,ensure});
+  return bootstrap;
 }
