@@ -199,13 +199,23 @@ export function createTrustedRoutePublicationAuthority({privateCommitmentKey}={}
   });
 }
 
+// Dormant exact compiler identity, not a durable restore, current scope,
+// account enrollment or permission to use a provider. A compiled table
+// remains pinned even when its issuer replaces the original witness; this
+// matcher, however, accepts only a still-issued exact witness.
+const compiledWitnesses=new WeakMap();
+export function matchesCompiledPublicationWitness(table,witness){
+  return compiledWitnesses.has(table)&&compiledWitnesses.get(table)===witness&&witnessData.has(witness);
+}
 /** Compile only a handle issued by the staged publication authority. */
 export function compileTrustedRouteTable(input={}) {
   const principal=authorizedPrincipal(input);
   if(!principal)return fail("forbidden");
-  const data=witnessData.get(ownData(input,"publicationWitness"));
+  const witness=ownData(input,"publicationWitness"),data=witnessData.get(witness);
   if(!data)return fail("unissued_publication_witness");
-  return compileCaptured(data);
+  const table=compileCaptured(data);
+  if(table.ok)compiledWitnesses.set(table,witness);
+  return table;
 }
 
 function compileCaptured({principal,publication,bindings,bindingRevision,aliasesByModel}) {
