@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { compileTrustedRouteTable,createTrustedRoutePublicationAuthority } from "./trusted-route-table.js";
+import { compileTrustedRouteTable,createTrustedRoutePublicationAuthority,matchesCompiledPublicationWitness } from "./trusted-route-table.js";
 import { createOrchestrationHarness } from "./orchestration-harness.js";
 import { proposeProviderRouteDraft } from "./admin-provider-config.js";
 import { createProviderHealthPolicy, createRouteHealth, decideProviderAttempt, claimProviderHealthAttempt, settleProviderHealthAttempt } from "./provider-health.js";
@@ -266,4 +266,27 @@ test("dormant weight ordering cannot restore excluded routes or tolerate invalid
   const bad=fixture();bad.publication.routes[0].weight=weight;
   assert.equal(compileFixture(bad).ok,false);
  }
+});
+
+test("dormant compiler matcher preserves exact issued witness and rejects copies or replaced witness",()=>{
+ const f=fixture(),issuer=createTrustedRoutePublicationAuthority(),old=issuer.publish(f);
+ assert.equal(old.ok,true);
+ const table=compileTrustedRouteTable({principal,publicationWitness:old.publicationWitness});
+ assert.equal(table.ok,true);
+ assert.equal(matchesCompiledPublicationWitness(table,old.publicationWitness),true);
+ assert.equal(matchesCompiledPublicationWitness({...table},old.publicationWitness),false);
+ assert.equal(matchesCompiledPublicationWitness(table,{...old.publicationWitness}),false);
+ const foreign=createTrustedRoutePublicationAuthority().publish(f);
+ assert.equal(foreign.ok,true);assert.equal(foreign.snapshotId,old.snapshotId);
+ assert.equal(matchesCompiledPublicationWitness(table,foreign.publicationWitness),false);
+ const next=structuredClone(f);next.publication.revision++;
+ const advanced=issuer.publish(next);assert.equal(advanced.ok,true);
+ assert.equal(matchesCompiledPublicationWitness(table,old.publicationWitness),false);
+ assert.equal(matchesCompiledPublicationWitness(table,advanced.publicationWitness),false);
+ assert.equal(compileTrustedRouteTable({principal,publicationWitness:old.publicationWitness}).ok,false);
+ // Existing compiled tables are immutable pinned snapshots; this new
+ // dormant matcher does not invalidate or change their selection logic.
+ assert.equal(select(table).ok,true);
+ const newTable=compileTrustedRouteTable({principal,publicationWitness:advanced.publicationWitness});
+ assert.equal(matchesCompiledPublicationWitness(newTable,advanced.publicationWitness),true);
 });

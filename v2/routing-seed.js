@@ -7,6 +7,12 @@ const token = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value)
 const operation = value => typeof value === "string" && /^[a-zA-Z0-9_-]{16,128}$/.test(value);
 const revision = value => Number.isSafeInteger(value) && value > 0;
 const fields = ["scope", "operationId", "publicationRevision", "bindingRevision", "snapshotId"];
+// Exact injected deriver identity only; no key or seed exposure and no
+// claim that an independently provisioned real routing key exists.
+const DERIVER_AUTHORITIES = new WeakMap();
+export function matchesRoutingSeedAuthority(deriver, authorityId) {
+  return token(authorityId) && DERIVER_AUTHORITIES.get(deriver) === authorityId;
+}
 
 function ownTuple(input, names) {
   if (!input || Object.getPrototypeOf(input) !== Object.prototype ||
@@ -45,7 +51,7 @@ export function createDormantRoutingSeedDeriver(config) {
   const key = exact && copyExactKey(exact.routingKey);
   if (!key || !token(exact.authorityId)) throw Error("invalid_routing_seed_configuration");
   const authority = exact.authorityId;
-  return Object.freeze({
+  const deriver = Object.freeze({
     derive(input) {
       const value = ownTuple(input, fields);
       if (!value || !token(value.scope) || !operation(value.operationId) ||
@@ -60,4 +66,6 @@ export function createDormantRoutingSeedDeriver(config) {
       ])).digest("hex");
     },
   });
+  DERIVER_AUTHORITIES.set(deriver, authority);
+  return deriver;
 }

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { createDormantRoutingSeedDeriver } from "./routing-seed.js";
+import { createDormantRoutingSeedDeriver, matchesRoutingSeedAuthority } from "./routing-seed.js";
 const authorityId = "a".repeat(64);
 const key = () => Buffer.alloc(32, 42);
 const tuple = {scope:"b".repeat(64),operationId:"synthetic-operation-0001",publicationRevision:3,bindingRevision:2,snapshotId:"c".repeat(64)};
@@ -50,4 +50,14 @@ test("intrinsic key length, exact copied bytes, no shadowed length or shared bac
     assert.throws(()=>createDormantRoutingSeedDeriver({routingKey,authorityId}),/invalid_routing_seed_configuration/);
   const slice=new Uint8Array(64).subarray(16,48);slice.fill(42);
   assert.equal(createDormantRoutingSeedDeriver({routingKey:slice,authorityId}).derive(tuple),make().derive(tuple));
+});
+test("dormant deriver authority matcher refuses forged objects and unrelated authority",()=>{
+ const exact=make();
+ assert.equal(matchesRoutingSeedAuthority(exact,authorityId),true);
+ assert.equal(matchesRoutingSeedAuthority({...exact},authorityId),false);
+ assert.equal(matchesRoutingSeedAuthority({derive:exact.derive},authorityId),false);
+ assert.equal(matchesRoutingSeedAuthority(exact,"b".repeat(64)),false);
+ assert.equal(matchesRoutingSeedAuthority(exact,undefined),false);
+ assert.equal(matchesRoutingSeedAuthority(null,authorityId),false);
+ assert.equal(matchesRoutingSeedAuthority(createDormantRoutingSeedDeriver({routingKey:key(),authorityId:"b".repeat(64)}),authorityId),false);
 });
