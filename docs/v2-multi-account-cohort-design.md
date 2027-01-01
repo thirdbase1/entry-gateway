@@ -156,3 +156,72 @@ and local database proofs. The test-only relation must never be copied
 into a hosted database or installed as a production authorization API.
 No production roles, migrations, runtime defaults, provider credentials,
 Cloudflare deployment or hosted data are changed here.
+
+## Dormant enrollment identity foundation (0018)
+
+The separate source migration
+`0018-v2-multi-account-enrollment-foundation.sql` adds only empty,
+owner-only identity relations and guards. It is the first structural step
+toward the design, not an activation migration. The existing canary's
+byte-pinned 0006–0017 migration set and runtime remain unchanged; do not
+add 0018 to a hosted deployment or migration hook without separate review.
+
+- `gw_v2_multi_subjects` records an exact future login name and PostgreSQL
+  role OID, role kind, tenant scope and publication authority. Existing
+  canary roles cannot be enrolled as future subjects. Future logins use
+  distinct `gw_v2_multi_runtime_*` or `gw_v2_multi_reconciler_*` names,
+  with no privilege, schema creation, temporary rights, old ledger access
+  or inappropriate role memberships at insertion. A managed database
+  creator's exact non-inheriting ADMIN-only automatic grant is permitted;
+  that is still administrative trust, not application access. An actual
+  future activation must independently check the live login/OID and
+  role/ACL state again. The relation alone is not authentication.
+- `gw_v2_multi_account_enrollments` records exact subject lifetime,
+  scope, authority, provider account and credential/transport generations.
+  Its composite subject foreign key rejects cross-tenant or cross-authority
+  attribution. It does not store provider credentials, route URLs, budgets,
+  quote values or receipt data. Existing account and scope budget foreign
+  keys require prior separate enrollment but add no credit.
+- The dedicated ledger owner allocates noncycling lifetimes across both
+  relations. Supplied lifetime/count values are replaced by the guard;
+  rollback does not recycle a sequence value. Login name/OID and exact
+  subject/account/generation pair cannot be reused within historical rows.
+  Identity fields cannot be edited, reactivated, deleted or truncated.
+  Role rotation requires a new separately attested login. The trusted
+  migration/database owner can still deliberately replace schema objects;
+  these are not protections against that administrator.
+- Up to 32 active account-generation rows per subject, corresponding to
+  the current bounded route envelope. An AFTER row trigger atomically
+  updates the single parent counter rather than counting a snapshot after
+  a lock. Concurrent READ COMMITTED and REPEATABLE READ writes cannot
+  exceed the cap. Retiring a child releases only that identity slot; it
+  does not touch financial holds. Retiring a subject blocks additions
+  immediately, and existing child rows remain historical; any eventual
+  reader must require both subject and child active. Historical rows are
+  never silently aged out.
+- Strict installation is an actual standalone superuser path; explicit
+  managed PostgreSQL 16+ installation repeats the existing database-owner
+  temporary ownership-transfer guard. All new tables, sequence and trigger
+  functions are owned by the NOLOGIN ledger owner; unexpected default or
+  effective ACLs abort transactionally, and existing facade and role
+  bindings remain byte-equivalent. No existing or future application role
+  receives a grant, no new public or restricted API facade is created,
+  and no enrollment row is inserted by the migration.
+
+The optional native PostgreSQL foundation test creates its own disposable
+strict and ordinary-managed databases with synthetic login roles, populates
+only local fixtures, verifies exact owner/ACL rollback, malformed and
+cross-scope identities, duplicate and dropped/recreated login denial,
+non-reused lifetime, one-way retirement, actual concurrent caps, and
+unchanged prior held/granted operations. It proves that even populated
+synthetic enrollment records cannot give an existing runtime or future
+fixture login direct table or dispatch rights.
+
+**Remaining prerequisite:** a separately designed private enrollment
+operator, current keyed publication/route/contract grant, an immutable
+original claim pin, exact current pre-dispatch eligibility checks, retained
+reconciliation authorization and the no-fallback-after-effect boundary.
+The foundation has none of these mutation/dispatch/receipt permissions
+and cannot be used for provider routing until those are independently
+proved. No hosted migration, production credential changes or provider
+calls are involved.
