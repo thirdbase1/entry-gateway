@@ -3,6 +3,10 @@
 import { createOperatorOwnedWorkerAuthoritySource } from "./operator-authority-config.js";
 import { createConiferNamedPrepaidContract } from "./conifer-named-prepaid-contract.js";
 const unavailable=()=>Error("unverified_operator_provider_profile");
+// Local provenance for the code-reviewed contract/bounds factory registry;
+// a generic caller-supplied factory cannot issue this proposal source.
+const REVIEWED_SOURCES=new WeakSet();
+export const isReviewedWorkerAuthoritySource=value=>REVIEWED_SOURCES.has(value);
 const token=v=>typeof v==="string"&&v.length===64&&/^[a-f0-9]{64}$/.test(v);
 const integer=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
 const exact=(value,fields)=>{if(!value||Object.getPrototypeOf(value)!==Object.prototype||Object.keys(value).length!==fields.length||!fields.every(k=>Object.hasOwn(value,k)))throw unavailable();return value;};
@@ -49,5 +53,6 @@ function attestedTextBounds(profile,{routes,aliasesByModel}){
   };
 }
 export function createWorkerV2AuthoritySource(bindings){
-  return createOperatorOwnedWorkerAuthoritySource({bindings,contractFactories:new Map([["conifer-named-prepaid-v1",conifer]]),boundsFactories:new Map([["attested-text-chat-bound-v1",attestedTextBounds]])});
+  const load=createOperatorOwnedWorkerAuthoritySource({bindings,contractFactories:new Map([["conifer-named-prepaid-v1",conifer]]),boundsFactories:new Map([["attested-text-chat-bound-v1",attestedTextBounds]])});
+  return async input=>{const source=await load(input);REVIEWED_SOURCES.add(source);return source;};
 }
