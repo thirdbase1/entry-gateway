@@ -9,3 +9,24 @@ Migration 0017 has no enrollment by default. The operator can enroll a provider 
 No runtime consumer, observer credential, provider dispatch, role enrollment, scheduler, production route, or migration application is installed by this source patch. The verifier's witness and transport must come from a separately authenticated, audited control plane, never the HTTP client. Receipt evidence must be constructed from the trusted dispatch response. The SQL facade trusts the separately scoped reconciler to authenticate provider evidence; it is not itself a provider signature verifier. The dedicated v2 ledger remains single-cohort. A complete live integration requires typed database-executor wiring, immutable response capture, a caller that retains cleanup ownership, independent local PostgreSQL roles/transactions and mock-wire coverage, and dedicated prepaid read-only credential attestation.
 
 Local verification: `node --test v2-conifer-available-balance.test.js`. The optional `v2/conifer-available-balance.postgres.test.js` uses only a disposable fresh loopback PostgreSQL fixture (explicit port and local test driver) or in-memory PGlite, with migrations 0006–0017, synthetic accounts and scoped login simulation. It verifies default-grant rollback, sequence access denial, stale/unmarked attempt rejection, single observation, pre-grant exclusion, a missing budget and native concurrent other-account claim, unchanged financial hold, same-tuple re-enrollment, and operator revision precedence. It also confirms the runtime cannot claim another account; the second account is tested only using a fixture owner. Do not run the fixture against a shared or hosted database.
+
+## Managed PostgreSQL migration follow-on (staged)
+
+Migration 0017 preserves the strict superuser install path. If 0016 used the
+explicit PostgreSQL 16+ managed bootstrap, the same dedicated database-owning
+session principal must opt in to the managed mode again using the exact
+`gw_v2.managed_bootstrap_admin` value. The migration checks the original
+isolated role attributes, exact creator-only ADMIN grants, existing ledger and
+facade ownership, and no extra role memberships. Temporary ownership-transfer
+rights are limited to the NOLOGIN ledger owner and trusted creator, then
+removed within the same transaction before postflight ownership, role and ACL
+verification. It does not grant a runtime role any additional privilege: only
+the reconciler may access the two new observer facade functions.
+
+Native PostgreSQL 17 regression tests exercise both strict and managed paths
+with real distinct role logins, late rollback on unexpected ACLs, rejection of
+incorrect owner/membership, and unchanged observer lifetime, ABA, duplicate
+race and scope semantics. The fixture seeds only synthetic data using its local
+superuser; managed Neon cohort enrollment, actual provider receipts and
+Cloudflare mode activation are separate and unverified. No real provider calls
+or hosted database modifications are included.
