@@ -1,3 +1,4 @@
+import {registerCleanupWork} from "./cleanup-registration.js";
 // Dormant read-only evidence for future requests, never settlement or retry.
 // All transports and witnesses must be supplied by trusted server enrollment.
 const HEX=/^[0-9a-f]{64}$/;
@@ -13,6 +14,10 @@ const URL="https://gateway-api.conifer.build/v1/balance";
 const POST="https://gateway-api.conifer.build/v1/chat/completions";
 const LIMIT=32768;
 const unresolved=Object.freeze({observed:false,allowRetry:false,charge:"unknown"});
+// Only a completed result from this verifier is accepted by the in-process
+// observer executor. This provenance is not provider authentication by itself.
+const OBSERVATIONS=new WeakSet();
+export const isConiferNoSpendableObservation=value=>OBSERVATIONS.has(value);
 const valid=(x,r)=>typeof x==="string"&&r.test(x);
 
 // Parse only JSON values in the documented flat balance and error shapes.
@@ -84,7 +89,7 @@ export async function observeConiferNoSpendable({attempt,receipt,witness,readCre
  typeof signal.removeEventListener!=="function"||typeof cleanup?.track!=="function"||
  !Number.isSafeInteger(timeoutMs)||timeoutMs<100||timeoutMs>MAX_READ_TIMEOUT_MS)return unresolved;
  // Snapshot exact scalar identity before asynchronous transport.
- const bound=Object.freeze(Object.fromEntries([...fields,"attempt","expectedKeyId","enrollmentLifetime","availabilityRevision"].map(k=>[k,attempt[k]])));
+ const bound=Object.freeze(Object.fromEntries([...fields,"attempt","expectedKeyId","enrollmentLifetime","availabilityRevision","authority"].map(k=>[k,attempt[k]])));
  const controller=new AbortController(),deadline=Date.now()+timeoutMs;
  const active=()=>!controller.signal.aborted&&!signal.aborted&&Date.now()<deadline;
  let cancelResult;
@@ -115,9 +120,10 @@ export async function observeConiferNoSpendable({attempt,receipt,witness,readCre
   }catch{return unresolved;}
  });
  try{
-  cleanup.track(work);
+  registerCleanupWork(cleanup,work);
   const result=await Promise.race([work,timedOut]);
-  return active()?result:unresolved;
+  if(!active()||result.observed!==true)return unresolved;
+  OBSERVATIONS.add(result);return result;
  }catch{return unresolved;}
  finally{clearTimeout(timer);signal.removeEventListener("abort",cancel);controller.abort();}
 }

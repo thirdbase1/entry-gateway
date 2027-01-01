@@ -99,7 +99,7 @@ test("production binding requires explicit isolated runtime mode before reading 
  const {createV2DatabaseExecutor}=await import("./database-executor.js");
  const mode="isolated-conifer-runtime-v1",url="postgresql://gw_v2_runtime:synthetic@fixture.neon.tech/fixture";
  let reads=0;
- for(const invalidMode of [undefined,"fixture-invoker","isolated-conifer-publisher-v1","isolated-conifer-reconciler-v1","__proto__"]){
+ for(const invalidMode of [undefined,"fixture-invoker","isolated-conifer-publisher-v1","isolated-conifer-reconciler-v1","isolated-conifer-observer-v1","__proto__"]){
    assert.throws(()=>createV2DatabaseExecutorFromBindings({GATEWAY_V2_DATABASE_ENABLED:"1",GATEWAY_V2_DATABASE_ROLE_MODE:invalidMode,get GATEWAY_V2_DATABASE_URL(){reads++;return url;}}),/v2_database_unconfirmed/);
  }
  assert.equal(reads,0);

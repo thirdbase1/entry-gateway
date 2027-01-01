@@ -1,6 +1,7 @@
 // Node local-v2 fixture only. No production parser, provider or billing changes.
 import { createWeightedAdmission, estimateReservationBytes } from "./weighted-admission.js";
 import { createIngressOwnership } from "./ingress-ownership.js";
+import { registerCleanupWork } from "./cleanup-registration.js";
 export const INPUT_CAP=256*1024, OUTPUT_CAP=256*1024;
 const LIMITS={decodedInputBytes:INPUT_CAP,responseBudgetBytes:OUTPUT_CAP,inputMultiplier:5,outputMultiplier:5,fixedBytes:128*1024};
 
@@ -11,9 +12,11 @@ function cleanupTracker(parent){
     track(promise){
       const work=Promise.resolve(promise).then(()=>{},()=>{});
       pending.add(work);
-      // Forward the same native promise, never re-assimilate a thenable.
-      parent?.track(work);
+      // Install local release before forwarding: a rejecting parent cannot
+      // leave this child permanently pending after the tracked work settles.
       void work.then(()=>pending.delete(work));
+      // Forward the same native promise, never re-assimilate a thenable.
+      registerCleanupWork(parent,work);
     },
     pending:()=>pending.size,
     async wait(){while(pending.size)await Promise.all([...pending]);},

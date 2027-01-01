@@ -13,6 +13,8 @@ const statements=new Map([
  [V2_SQL.settle,"SELECT gw_v2_api.settle_refusal($1,$2,$3::uuid,$4,$5,$6::bigint,$7::bigint,$8) AS result"],
  [V2_SQL.settleReconcilableProviderBound,"SELECT gw_v2_api.settle_reconcilable($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::bigint,$12::bigint,$13,$14,$15,$16,$17,$18,$19) AS result"],
  [V2_SQL.lookupConiferReconciliation,"SELECT * FROM gw_v2_api.lookup_reconciliation($1,$2,$3::uuid,$4)"],
+ [V2_SQL.lookupConiferObserverAttempt,V2_SQL.lookupConiferObserverAttempt],
+ [V2_SQL.recordConiferNoSpendable,V2_SQL.recordConiferNoSpendable],
  [V2_SQL.publish,"SELECT gw_v2_api.publish($1,$2,$3,$4::bigint,$5::bigint,$6::bigint,$7::bigint,$8,$9::jsonb) AS result"],
  [V2_SQL.restore,"SELECT * FROM gw_v2_api.restore($1)"],
 ]);

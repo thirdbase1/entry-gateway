@@ -11,6 +11,9 @@ export const V2_SQL=Object.freeze({
   lookupReconcilableProviderRequest: "SELECT provider_request_id,authority,provider_account,expected_key_id FROM public.gw_v2_lookup_conifer_reconcilable_request($1,$2,$3::uuid,$4,$5,$6)",
   settleReconcilableProviderBound: "SELECT public.gw_v2_settle_conifer_reconcilable($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::bigint,$12::bigint,$13,$14,$15,$16,$17,$18,$19) AS result",
   lookupConiferReconciliation: "SELECT * FROM public.gw_v2_lookup_conifer_reconciliation($1,$2,$3::uuid,$4)",
+  lookupConiferObserverAttempt: `SELECT * FROM gw_v2_api.lookup_conifer_observer_attempt($1,$2,$3::uuid,$4)
+          WHERE "providerAccount"=$5 AND "expectedKeyId"=$6 AND "credentialGeneration"=$7 AND "transportGeneration"=$8 AND authority=$9`,
+  recordConiferNoSpendable: "SELECT gw_v2_api.record_conifer_no_spendable($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9::bigint,$10::bigint,$11::bigint) AS result",
   claimProviderBound: "SELECT public.gw_v2_claim_conifer_bound($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::bigint,$12::bigint,$13,$14,$15) AS result",
   grantProviderBound: "SELECT public.gw_v2_grant_conifer_bound($1,$2,$3::uuid,$4) AS result",
   bindProviderRequest: "SELECT public.gw_v2_bind_conifer_request($1,$2,$3::uuid,$4,$5,$6,$7,$8) AS result",
