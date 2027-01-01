@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { createDurableRoutePublicationAuthority } from "./durable-route-publication.js";
 import { compileTrustedRouteTable } from "./trusted-route-table.js";
+import { createNativeSelectionStep } from "./native-selection-step.js";
 import { createServerAdmissionAuthority, createDurableLogicalOperationFence } from "./server-admission-authority.js";
 import { createAccountingStore } from "./accounting-store.js";
 import { isConiferNamedPrepaidContract } from "./conifer-named-prepaid-contract.js";
@@ -88,11 +89,12 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
     if(!confirmed.ok)return unavailable;
     const table=compileTrustedRouteTable({principal:input.principal,publicationWitness:confirmed.publicationWitness});
     if(!table.ok||signal?.aborted||now()>=deadline)return unavailable;
-    const bound=await bounded(()=>requestBounds({request,protocol,model:nativeContext.model}),{signal,tracker:cleanup});
+    const captured=Object.freeze({scope,operationId,protocol,request,nativeContext,signal,cleanup});
+    const boundsPromise=selectionStep.requestBounds(context,captured);
+    const bound=await boundsPromise;
     const mode=/:free$/i.test(nativeContext.model)?"free":"paid";
     const nativeIntent=Object.freeze({model:nativeContext.model,protocol,action:nativeContext.action});
-    const selection=table.select({model:nativeContext.model,protocol,action:nativeContext.action??undefined,body:request,
-      inputTokenUpperBound:bound?.inputTokenUpperBound,maxOutputTokens:bound?.maxOutputTokens,atMs:now()});
+    const selection=selectionStep.select(context,captured,table,confirmed.publicationWitness,boundsPromise,bound);
     if(!selection.ok)return {status:"invalid_request"};
     const eligible=[];
     for(const handle of selection.candidates.slice(0,nativeContext.fallbackAllowed?8:1)){
@@ -300,5 +302,6 @@ export function createV2NativeRuntime({enabled=false,query,publicationAuthority,
     }
     return result;
   }});
+  const selectionStep=createNativeSelectionStep({admissionAuthority:admission,requestBounds,bounded,now});
   return Object.freeze({run:input=>admission.run(input)});
 }
