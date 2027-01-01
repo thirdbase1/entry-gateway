@@ -3,6 +3,11 @@ import { V2_SQL } from "./database-statements.js";
 // secret reads, live admin endpoint, role grants or credential storage.
 import { createHmac } from "node:crypto";
 import { createTrustedRoutePublicationAuthority } from "./trusted-route-table.js";
+const DURABLE_AUTHORITIES=new WeakMap();
+export function matchesDurableRoutePublicationAuthority(value,authority,commitmentKeyId){
+ const identity=DURABLE_AUTHORITIES.get(value);
+ return !!identity&&identity.authority===authority&&identity.commitmentKeyId===commitmentKeyId;
+}
 const token=v=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v);
 const integer=v=>Number.isSafeInteger(v)&&v>=0;
 const fail=code=>Object.freeze({ok:false,code});
@@ -41,7 +46,7 @@ export function createDurableRoutePublicationAuthority({authority,commitmentKeyI
     finally{inFlight=false;}
   }
   function refuse(code){unusable=true;return fail(code);}
-  return Object.freeze({
+  const issuedAuthority=Object.freeze({
     async publish({expectedPublicationRevision,expectedBindingRevision,input}) {
       return guard(async()=>{
         if(!integer(expectedPublicationRevision)||expectedPublicationRevision>=Number.MAX_SAFE_INTEGER||!integer(expectedBindingRevision))return fail("invalid_expected_revision");
@@ -72,4 +77,5 @@ export function createDurableRoutePublicationAuthority({authority,commitmentKeyI
       });
     },
   });
+  DURABLE_AUTHORITIES.set(issuedAuthority,Object.freeze({authority,commitmentKeyId}));return issuedAuthority;
 }
