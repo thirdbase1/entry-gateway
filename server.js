@@ -1,4 +1,5 @@
 import express from "express";
+import { reportedTokenCount, matchingCacheWriteDetails, usageOf, mergeUsage } from "./cache-write-observation.js";
 import { createLocalIngress as createNativeIngress, OUTPUT_CAP as NATIVE_INGRESS_OUTPUT_CAP, authenticateIngress, closeRejectedIngressInput } from "./v2/local-ingress-adapter.js";
 import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -1028,90 +1029,6 @@ const headers = (r, p) => {
 // infer writes from uncached prompt tokens. Official schemas:
 // https://developers.openai.com/api/docs/guides/prompt-caching
 // https://platform.claude.com/docs/en/build-with-claude/prompt-caching
-const reportedTokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-function cacheWriteDetailsOf(u, promptDetails) {
-  const openai = promptDetails.cache_write_tokens_details;
-  const openaiShort = reportedTokenCount(openai?.ttl_30m_tokens);
-  const openaiLong = reportedTokenCount(openai?.ttl_12h_tokens);
-  if (openaiShort !== undefined && openaiLong !== undefined) return { "30m": openaiShort, "12h": openaiLong };
-  const anthropic = u.cache_creation ?? promptDetails.cache_creation;
-  const claudeShort = reportedTokenCount(anthropic?.ephemeral_5m_input_tokens);
-  const claudeLong = reportedTokenCount(anthropic?.ephemeral_1h_input_tokens);
-  if (claudeShort !== undefined && claudeLong !== undefined) return { "5m": claudeShort, "1h": claudeLong };
-  return undefined;
-}
-const cacheWriteDetailTotal = details => details ? Object.values(details).reduce((sum, n) => sum + n, 0) : undefined;
-const matchingCacheWriteDetails = (details, total) => cacheWriteDetailTotal(details) === total ? details : undefined;
-
-const usageOf = x => {
-  // Anthropic's streaming Messages API only reports cache_creation_input_tokens
-  // and cache_read_input_tokens on the message_start event, and there they're
-  // nested at message_start.message.usage -- NOT top-level x.usage like every
-  // other event (message_delta) or non-streaming response. Without checking
-  // x.message?.usage here, message_start's usage object was never found, so
-  // every Claude cache_read/cache_write count was silently lost for ANY
-  // streaming Claude call (confirmed 2026-08-18: claude-sonnet-4.5 showed
-  // 30.5M input tokens but a flat 0 cache_read across all of it in
-  // production /metrics, despite the app's own addCacheControl() correctly
-  // requesting prompt caching on every request -- caching was genuinely
-  // happening upstream, this gateway just never read the field reporting it).
-  // Confirmed against Anthropic's docs: cache fields only ever appear on
-  // message_start (streaming) or the single response.usage (non-streaming).
-  const u = x?.usage || x?.response?.usage || x?.usageMetadata || x?.message?.usage;
-  if (!u) return null;
-  const promptDetails = u.prompt_tokens_details || u.input_tokens_details || {};
-  const completionDetails = u.completion_tokens_details || u.output_tokens_details || {};
-  // prompt_cache_hit_tokens/prompt_cache_miss_tokens is DeepSeek's own
-  // field naming for the same concept (their OpenAI-compat endpoint
-  // doesn't use cached_tokens) -- added 2026-08-17 alongside the
-  // OpenAI-style fields already handled below, so any DeepSeek route
-  // reports cache hits correctly too, not just OpenAI/Anthropic-shaped
-  // ones.
-  const rawRead = u.cache_read_input_tokens ?? u.cache_read_tokens ?? u.cached_tokens ?? promptDetails.cached_tokens ?? u.cachedContentTokenCount ?? u.prompt_cache_hit_tokens;
-  const rawWrite = u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? u.cache_write_tokens ?? promptDetails.cache_write_tokens;
-  const cacheRead = reportedTokenCount(rawRead) ?? 0;
-  const writeDetails = cacheWriteDetailsOf(u, promptDetails);
-  const cacheWrite = reportedTokenCount(rawWrite) ?? cacheWriteDetailTotal(writeDetails) ?? 0;
-  const malformedCache = (rawRead !== undefined && reportedTokenCount(rawRead) === undefined) ||
-    (rawWrite !== undefined && reportedTokenCount(rawWrite) === undefined && !writeDetails);
-  const completeWriteDetails = matchingCacheWriteDetails(writeDetails, cacheWrite);
-  return {
-    input: reportedTokenCount(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount),
-    output: reportedTokenCount(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount),
-    cache_read: cacheRead,
-    cache_write: cacheWrite,
-    ...(malformedCache ? { input_breakdown_unverified: true } : {}),
-    ...(completeWriteDetails ? { cache_write_details: completeWriteDetails } : {}),
-    reasoning: u.reasoning_tokens ?? completionDetails.reasoning_tokens ?? u.thoughtsTokenCount ?? 0
-  };
-};
-
-// Merges usage across SSE events instead of last-non-null-wins. Anthropic's
-// message_start (has real cache_read/cache_creation, only output_tokens=1)
-// arrives BEFORE message_delta (cumulative output_tokens, but no cache
-// fields at all -- see usageOf's comment above), so simply overwriting with
-// the latest non-null usageOf() result clobbered message_start's real cache
-// counts with message_delta's zeroed-out ones. Every field only grows or
-// stays flat across one response's events, so taking the max per-field
-// across all events seen is always correct and never double-counts.
-function mergeUsage(prev, next) {
-  if (!next) return prev;
-  if (!prev) return next;
-  const cacheWrite = Math.max(prev.cache_write || 0, next.cache_write || 0);
-  // Later sparse usage events do not erase a complete earlier breakdown.
-  // Never combine different snapshots into invented lifetime counts.
-  const details = matchingCacheWriteDetails(next.cache_write_details, cacheWrite) ?? matchingCacheWriteDetails(prev.cache_write_details, cacheWrite);
-  const maxKnown = (a, b) => a === undefined ? b : b === undefined ? a : Math.max(a, b);
-  return {
-    input: maxKnown(prev.input, next.input),
-    output: maxKnown(prev.output, next.output),
-    cache_read: Math.max(prev.cache_read || 0, next.cache_read || 0),
-    cache_write: cacheWrite,
-    ...(prev.input_breakdown_unverified || next.input_breakdown_unverified ? { input_breakdown_unverified: true } : {}),
-    ...(details ? { cache_write_details: details } : {}),
-    reasoning: Math.max(prev.reasoning || 0, next.reasoning || 0),
-  };
-}
 
 // Fallback cache-pricing MULTIPLIERS (relative to a route's own `cost.input`)
 // for model families that support prompt caching but don't have explicit
