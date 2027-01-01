@@ -10,6 +10,25 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 const authFailed = Object.freeze({status:"unauthorized"});
 const invalid = Object.freeze({status:"invalid_request"});
 const unavailable = Object.freeze({status:"authority_unavailable"});
+// Dormant provenance of the existing authenticated callback handoff, not a
+// committed logical operation, route validation, or permission to dispatch.
+// A caller-supplied idempotency key is bounded intent, not trusted randomness.
+const ACTIVE_CONTEXTS=new WeakMap();
+const boundedModel=value=>typeof value==="string"&&/^[A-Za-z0-9._:/-]{1,261}$/.test(value);
+const readOwn=(value,key)=>Object.getOwnPropertyDescriptor(value,key)?.value;
+export function matchesAuthenticatedAdmissionContext(context,admissionAuthority,expected){
+  const data=ACTIVE_CONTEXTS.get(context);
+  if(!data||data.authority!==admissionAuthority)return false;
+  try{
+    const fields=["scope","operationId","protocol","model","action","fallbackAllowed"];
+    if(!expected||Object.getPrototypeOf(expected)!==Object.prototype||Reflect.ownKeys(expected).length!==fields.length)return false;
+    if(!fields.every(k=>ownData(expected,k)&&readOwn(expected,k)===data[k]))return false;
+    // The existing callback object is mutable; do not recognize a modified
+    // scope, operation, protocol, or substituted native intent.
+    return ["scope","operationId","protocol"].every(k=>ownData(context,k)&&readOwn(context,k)===data[k])&&
+      ownData(context,"nativeContext")&&readOwn(context,"nativeContext")===data.nativeContext;
+  }catch{return false;}
+}
 
 /** Enrollment is a private server-owned snapshot, independent of provider
  * credentials, admin identity and legacy inference authorization. Multiple
@@ -30,7 +49,7 @@ export function createServerAdmissionAuthority({enrollments,verifyInferenceBeare
     seen.add(entry.credentialHash);
     privateKeys.push({hash:Buffer.from(entry.credentialHash,"hex"),scope:entry.scope});
   }
-  return Object.freeze({
+  const issuedAuthority=Object.freeze({
     async run({authorization,operationId,protocol,request,deadline,signal,sink,nativeContext,cleanup}) {
       // Only concrete server context fields are read. Never spread HTTP body,
       // request headers or actor assertions into the trusted callback.
@@ -52,10 +71,25 @@ export function createServerAdmissionAuthority({enrollments,verifyInferenceBeare
       // The trusted compiler validates the native payload, exact route
       // snapshot, capability declaration, quote and fallback policy. Scope
       // comes from the server, not model JSON.
-      try {return await runAuthorized({scope,operationId,protocol,request,deadline,signal,sink,...(cleanup===undefined?{}:{cleanup}),...(nativeContext===undefined?{}:{nativeContext:Object.freeze({model:nativeContext.model,action:nativeContext.action,fallbackAllowed:nativeContext.fallbackAllowed})})});}
-      catch{return unavailable;}
+      let context;
+      try {
+        context={scope,operationId,protocol,request,deadline,signal,sink,...(cleanup===undefined?{}:{cleanup}),...(nativeContext===undefined?{}:{nativeContext:Object.freeze({model:nativeContext.model,action:nativeContext.action,fallbackAllowed:nativeContext.fallbackAllowed})})};
+        const intent=context.nativeContext;
+        // Only a bounded native intent captured by the existing validated
+        // path can have provenance. Recheck the copied values, not mutable
+        // original nativeContext properties. Existing callback behavior
+        // remains unchanged for non-native or unrecognized intent.
+        if(intent&&boundedModel(intent.model)&&typeof intent.fallbackAllowed==="boolean"&&
+          (protocol==="gemini-generate"?["generateContent","streamGenerateContent"].includes(intent.action):intent.action===null)){
+          ACTIVE_CONTEXTS.set(context,Object.freeze({authority:issuedAuthority,scope,operationId,protocol,nativeContext:intent,
+            model:intent.model,action:intent.action,fallbackAllowed:intent.fallbackAllowed}));
+        }
+        return await runAuthorized(context);
+      }catch{return unavailable;}
+      finally{if(context)ACTIVE_CONTEXTS.delete(context);}
     },
   });
+  return issuedAuthority;
 }
 
 /** A committed logical fence's exact positive acknowledgment is permission
