@@ -4,7 +4,9 @@ import { neon } from "@neondatabase/serverless";
 import { V2_SQL } from "./database-statements.js";
 import { isolatedRoleStatement } from "./isolated-role-statements.js";
 import {reconciliationFields,parseConiferReconciliationTarget,parseConiferReconciliationRecord} from "./conifer-reconciliation-record.js";
-const counts=new Map([[V2_SQL.runtimeCohort,0],[V2_SQL.claim,13],[V2_SQL.grant,4],[V2_SQL.lookup,3],[V2_SQL.settle,8],[V2_SQL.claimProviderBound,15],[V2_SQL.claimReconcilableProviderBound,17],[V2_SQL.grantReconcilableProviderBound,6],[V2_SQL.bindReconcilableProviderRequest,10],[V2_SQL.lookupReconcilableProviderRequest,6],[V2_SQL.settleReconcilableProviderBound,19],[V2_SQL.lookupConiferReconciliation,4],[V2_SQL.grantProviderBound,4],[V2_SQL.bindProviderRequest,8],[V2_SQL.lookupProviderRequest,4],[V2_SQL.settleProviderBound,17],[V2_SQL.logicalClaim,3],[V2_SQL.publish,9],[V2_SQL.restore,1]]);
+import {isConiferNoSpendableObservation} from "./conifer-available-balance.js";
+import {registerCleanupWork} from "./cleanup-registration.js";
+const counts=new Map([[V2_SQL.runtimeCohort,0],[V2_SQL.claim,13],[V2_SQL.grant,4],[V2_SQL.lookup,3],[V2_SQL.settle,8],[V2_SQL.claimProviderBound,15],[V2_SQL.claimReconcilableProviderBound,17],[V2_SQL.grantReconcilableProviderBound,6],[V2_SQL.bindReconcilableProviderRequest,10],[V2_SQL.lookupReconcilableProviderRequest,6],[V2_SQL.settleReconcilableProviderBound,19],[V2_SQL.lookupConiferReconciliation,4],[V2_SQL.lookupConiferObserverAttempt,9],[V2_SQL.recordConiferNoSpendable,11],[V2_SQL.grantProviderBound,4],[V2_SQL.bindProviderRequest,8],[V2_SQL.lookupProviderRequest,4],[V2_SQL.settleProviderBound,17],[V2_SQL.logicalClaim,3],[V2_SQL.publish,9],[V2_SQL.restore,1]]);
 const token=v=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v);
 const integer=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
 const uuid=v=>typeof v==="string"&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
@@ -12,6 +14,16 @@ const providerKey=v=>typeof v==="string"&&/^key_[A-Z0-9]{26}$/.test(v);
 const providerRequest=v=>typeof v==="string"&&/^req_[A-Z0-9]{26}$/.test(v);
 const nativeModel=v=>typeof v==="string"&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(v)&&! /^(auto|beta-auto|manual-router|custom-router-.*)$/i.test(v);
 const positiveNano=v=>typeof v==="string"&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n;
+// The observer lane reads only an exactly scoped recent held witness and
+// records availability only. All statement arguments have an explicit type.
+const observerStatements=new Set([V2_SQL.lookupConiferObserverAttempt,V2_SQL.recordConiferNoSpendable]);
+const observerTargetFields=Object.freeze(["scope","operationHash","attempt","quoteDigest","providerAccount","expectedKeyId","credentialGeneration","transportGeneration","authority"]);
+const observerRowFields=Object.freeze([...observerTargetFields.slice(0,-1),"enrollmentLifetime","availabilityRevision","authority","dispatchGranted","state"]);
+const observerBoundFields=Object.freeze(observerRowFields.slice(0,-2));
+const observerEvidenceFields=Object.freeze([...observerBoundFields,"observed","availableNano","allowRetry","charge"]);
+const nonnegativeBigint=v=>typeof v==="string"&&/^(0|[1-9][0-9]{0,18})$/.test(v)&&BigInt(v)<=9223372036854775807n;
+const noSpendableNano=v=>typeof v==="string"&&/^(0|-[1-9][0-9]{0,15})$/.test(v)&&BigInt(v)>=-9007199254740991n;
+const observerIdentity=p=>token(p[0])&&token(p[1])&&uuid(p[2])&&token(p[3])&&token(p[4])&&providerKey(p[5])&&token(p[6])&&token(p[7]);
 const providerStatements=new Set([V2_SQL.claimProviderBound,V2_SQL.claimReconcilableProviderBound,V2_SQL.grantReconcilableProviderBound,V2_SQL.bindReconcilableProviderRequest,V2_SQL.lookupReconcilableProviderRequest,V2_SQL.settleReconcilableProviderBound,V2_SQL.lookupConiferReconciliation,V2_SQL.grantProviderBound,V2_SQL.bindProviderRequest,V2_SQL.lookupProviderRequest,V2_SQL.settleProviderBound]);
 const MAX_RESULT=512*1024;
 function invalid(){return Error("v2_database_invalid_query");}
@@ -65,6 +77,9 @@ function parameters(statement,args){
     if(typeof value!=="string"||value.length===0||value.length>512||/[\u0000-\u001f\u007f]/.test(value))throw invalid();
     params.push(value);
   }
+  if(observerStatements.has(statement)&&(!observerIdentity(params)||
+    (statement===V2_SQL.lookupConiferObserverAttempt?params[8]!=="conifer":
+      !positiveNano(params[8])||!nonnegativeBigint(params[9])||!noSpendableNano(params[10]))))throw invalid();
   if(providerStatements.has(statement)){
     if(!token(params[0])||!token(params[1])||!uuid(params[2])||!token(params[3]))throw invalid();
     if((statement===V2_SQL.claimProviderBound||statement===V2_SQL.claimReconcilableProviderBound)&&(
@@ -89,6 +104,7 @@ const results=new Map([
   [V2_SQL.claimProviderBound,new Set(["invalid","provider_unenrolled","unenrolled","conflict","duplicate","provider_budget","provider_availability","provider_capacity","budget"])],
   [V2_SQL.grantReconcilableProviderBound,new Set(["not_reserved"])],
   [V2_SQL.bindReconcilableProviderRequest,new Set(["unresolved","conflict","bound"])],
+  [V2_SQL.recordConiferNoSpendable,new Set(["observed","unresolved"])],
   [V2_SQL.settleReconcilableProviderBound,new Set(["invalid","unresolved","conflict","settled"])],
   [V2_SQL.grantProviderBound,new Set(["not_reserved"])],
   [V2_SQL.bindProviderRequest,new Set(["unresolved","conflict","bound"])],
@@ -102,6 +118,7 @@ const resultColumns=new Map([
   [V2_SQL.runtimeCohort,["scope","providerAccount","authority"].map(textField)],
   [V2_SQL.lookup,[textField("attempt"),textField("quoteDigest"),textField("state"),["dispatchGranted",16]]],
   [V2_SQL.lookupConiferReconciliation,reconciliationFields.map(textField)],
+  [V2_SQL.lookupConiferObserverAttempt,observerRowFields.map(name=>name==="dispatchGranted"?[name,16]:textField(name))],
   [V2_SQL.lookupReconcilableProviderRequest,["provider_request_id","authority","provider_account","expected_key_id"].map(textField)],
   [V2_SQL.lookupProviderRequest,["provider_request_id","authority","provider_account","expected_key_id"].map(textField)],
   [V2_SQL.restore,[...['publicationRevision','bindingRevision','snapshotId','commitmentKeyId','commitmentKeyCheck'].map(textField),["routeWitnesses",3802]]],
@@ -117,7 +134,7 @@ function checkedResult(statement,params,result){
   return checkedRows(statement,params,Object.getOwnPropertyDescriptor(result,"rows")?.value);
 }
 function checkedRows(statement,params,rows){
-  const optional=statement===V2_SQL.runtimeCohort||statement===V2_SQL.lookup||statement===V2_SQL.restore||statement===V2_SQL.lookupProviderRequest||statement===V2_SQL.lookupReconcilableProviderRequest||statement===V2_SQL.lookupConiferReconciliation;
+  const optional=statement===V2_SQL.runtimeCohort||statement===V2_SQL.lookup||statement===V2_SQL.restore||statement===V2_SQL.lookupProviderRequest||statement===V2_SQL.lookupReconcilableProviderRequest||statement===V2_SQL.lookupConiferReconciliation||statement===V2_SQL.lookupConiferObserverAttempt;
   const clean=denseArray(rows,optional?0:1,1,unavailable);
   if(!clean.length)return clean;
   if(statement===V2_SQL.runtimeCohort){const row=record(clean[0],["scope","providerAccount","authority"],unavailable);if(!Object.values(row).every(token))throw unavailable();return [row];}
@@ -126,6 +143,13 @@ function checkedRows(statement,params,rows){
     if(!uuid(row.attempt)||!token(row.quoteDigest)||row.quoteDigest!==params[2]||typeof row.dispatchGranted!=="boolean"||
        !["held","succeeded","failed_known","refused_before_dispatch"].includes(row.state)||
        (row.state==="refused_before_dispatch"&&row.dispatchGranted)||(row.state!=="held"&&row.state!=="refused_before_dispatch"&&!row.dispatchGranted))throw unavailable();
+    return [row];
+  }
+  if(statement===V2_SQL.lookupConiferObserverAttempt){
+    const row=record(clean[0],observerRowFields,unavailable);
+    if(observerTargetFields.some((f,i)=>row[f]!==params[i])||row.authority!=="conifer"||
+      !positiveNano(row.enrollmentLifetime)||!nonnegativeBigint(row.availabilityRevision)||
+      row.dispatchGranted!==true||row.state!=="held")throw unavailable();
     return [row];
   }
   if(statement===V2_SQL.lookupConiferReconciliation){
@@ -155,6 +179,7 @@ const ROLE_MODES=Object.freeze({
   "isolated-conifer-runtime-v1":Object.freeze({login:"gw_v2_runtime",statements:new Set([V2_SQL.runtimeCohort,V2_SQL.logicalClaim,V2_SQL.claimReconcilableProviderBound,V2_SQL.grantReconcilableProviderBound,V2_SQL.bindReconcilableProviderRequest,V2_SQL.lookup,V2_SQL.lookupReconcilableProviderRequest,V2_SQL.settle,V2_SQL.settleReconcilableProviderBound,V2_SQL.restore])}),
   "isolated-conifer-publisher-v1":Object.freeze({login:"gw_v2_publisher",statements:new Set([V2_SQL.publish,V2_SQL.restore])}),
   "isolated-conifer-reconciler-v1":Object.freeze({login:"gw_v2_reconciler",statements:new Set([V2_SQL.lookupConiferReconciliation,V2_SQL.settleReconcilableProviderBound])}),
+  "isolated-conifer-observer-v1":Object.freeze({login:"gw_v2_reconciler",observer:true,statements:observerStatements}),
 });
 function roleConnectionValid(value,role){
   if(!connectionValid(value))return false;
@@ -186,26 +211,69 @@ function createExecutor({enabled,connectionString,timeoutMs=3000,maxInflight=4,r
   let inflight=0;
   async function query(statement,args,{cleanup}={}){
     if(cleanup!==undefined&&typeof cleanup?.track!=="function")throw invalid();
+    if(observerStatements.has(statement)&&(role?.observer!==true||typeof cleanup?.track!=="function"))throw invalid();
     const params=parameters(statement,args);
     if(role&&!role.statements.has(statement))throw invalid();
     const wireStatement=role?isolatedRoleStatement(statement):statement;
     if(inflight>=maxInflight)throw unavailable();
     inflight++;
     const controller=new AbortController(),deadline=Date.now()+timeoutMs;
-    let timer;
-    const timedOut=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(unavailable());},timeoutMs);});
+    let timer,openGate;
+    // Register the actual native I/O promise before permitting any SQL. A
+    // rejected cleanup registration must not orphan a request, leave the
+    // admission slot held or create an unhandled timeout rejection.
+    const gate=new Promise(resolve=>{openGate=resolve;});
     // NeonQueryPromise is a thenable that executes on each assimilation.
-    // Convert it to one native Promise exactly once, then retain this single
-    // underlying I/O ownership until it actually settles, even after timeout.
-    const work=Promise.resolve().then(()=>sql.query(wireStatement,params,{fullResults:true,fetchOptions:{signal:controller.signal,redirect:"manual"}})).then(result=>{
+    // Assimilate it exactly once inside the tracked promise, only after the
+    // owner accepted registration. A closed gate settles without transport.
+    const work=gate.then(async approved=>{
+      if(!approved)return null;
+      // A stalled event loop can delay the timer beyond its wall clock.
+      if(controller.signal.aborted||Date.now()>=deadline)throw unavailable();
+      let result;
+      try{result=await sql.query(wireStatement,params,{fullResults:true,fetchOptions:{signal:controller.signal,redirect:"manual"}});}
+      catch{throw unavailable();}
       const checked=checkedResult(statement,params,result);
       if(JSON.stringify(checked).length>MAX_RESULT||Date.now()>=deadline)throw unavailable();
       return checked;
-    },()=>{throw unavailable();}).finally(()=>{inflight--;clearTimeout(timer);});
-    // A caller's ingress envelope must retain the actual underlying I/O,
-    // not merely this timeout-racing query Promise.
-    cleanup?.track(work);
-    try{return await Promise.race([work,timedOut]);}catch{throw unavailable();}
+    }).finally(()=>{inflight--;clearTimeout(timer);});
+    try{registerCleanupWork(cleanup,work);}
+    catch{
+      controller.abort();openGate(false);await work;throw unavailable();
+    }
+    const remaining=deadline-Date.now();
+    if(remaining<=0){controller.abort();openGate(false);await work;throw unavailable();}
+    const timedOut=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(unavailable());},remaining);});
+    // Install rejection handlers before opening the gate; after timeout the
+    // tracked promise still owns the actual callback until it settles.
+    const outcome=Promise.race([work,timedOut]);
+    openGate(true);
+    try{return await outcome;}catch{throw unavailable();}
+  }
+  if(role?.observer===true){
+    // No generic query escapes this explicit observer executor. A witness
+    // belongs to exactly this executor and is consumed once a valid record
+    // is attempted, including when the response is lost. A separate lookup
+    // (which rechecks the durable row) is required for any later decision.
+    const issuedAttempts=new WeakSet();
+    return Object.freeze({
+      async lookupObserverAttempt(raw,{cleanup}={}){
+        const target=record(raw,observerTargetFields,invalid);
+        const rows=await query(V2_SQL.lookupConiferObserverAttempt,observerTargetFields.map(f=>target[f]),{cleanup});
+        if(!rows.length)return null;
+        const witness=Object.freeze(rows[0]);issuedAttempts.add(witness);return witness;
+      },
+      async recordNoSpendable(witness,raw,{cleanup}={}){
+        if(!issuedAttempts.has(witness)||!isConiferNoSpendableObservation(raw)||typeof cleanup?.track!=="function")throw invalid();
+        const evidence=record(raw,observerEvidenceFields,invalid);
+        if(observerBoundFields.some(f=>evidence[f]!==witness[f])||evidence.authority!=="conifer"||
+          evidence.observed!==true||evidence.allowRetry!==false||evidence.charge!=="unknown"||!noSpendableNano(evidence.availableNano))throw invalid();
+        const args=[...observerBoundFields.slice(0,-1).map(f=>evidence[f]),evidence.availableNano];
+        issuedAttempts.delete(witness);
+        const rows=await query(V2_SQL.recordConiferNoSpendable,args,{cleanup});
+        return rows[0].result;
+      },
+    });
   }
   return Object.freeze({query,...(role?.login==="gw_v2_runtime"?{cohort:async cleanup=>{const rows=await query(V2_SQL.runtimeCohort,[],{cleanup});if(rows.length!==1)throw unavailable();return rows[0];}}:{})});
 }

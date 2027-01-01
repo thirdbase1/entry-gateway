@@ -7,6 +7,7 @@ const config :Workerd.Config = (
         (name = "v2/weighted-admission.js", esModule = embed "weighted-admission.js"),
         (name = "v2/ingress-ownership.js", esModule = embed "ingress-ownership.js"),
         (name = "v2/local-ingress-adapter.js", esModule = embed "local-ingress-adapter.js"),
+        (name = "v2/cleanup-registration.js", esModule = embed "cleanup-registration.js"),
         (name = "v2/native-response.js", esModule = embed "native-response.js"),
         (name = "v2/sse-settlement-fence.js", esModule = embed "sse-settlement-fence.js"),
         (name = "stream-outcome.js", esModule = embed "../stream-outcome.js"),
