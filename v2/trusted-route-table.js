@@ -243,7 +243,7 @@ function compileCaptured({principal,publication,bindings,bindingRevision,aliases
       card.routes.map(r=>[r.routeId,r.routeRevision,r.modelId,r.providerId,r.protocol,r.enabled,r.priority,r.weight,profile(r.v2Capabilities),r.configuredRateMicroUsdPerMillion,
         privateExact.get(r.routeId).providerAccount,privateExact.get(r.routeId).credentialGeneration,privateExact.get(r.routeId).transportGeneration]),
       [...nativeModels.values()].map(m=>[m.id,m.aliases])]);
-    const handles=new WeakMap();
+    const handles=new WeakMap(), issuedSelections=new WeakSet();
     function select(input) {
       let selection;
       try{selection=selectCompatibleProviderRoutes({...input,registry:catalog});}catch{return fail("invalid_route_selection");}
@@ -264,9 +264,49 @@ function compileCaptured({principal,publication,bindings,bindingRevision,aliases
         handles.set(handle,{candidate,identity,binding});
         return handle;
       });
-      return Object.freeze({ok:true,publicModel:selection.publicModel,requirements:selection.requirements,candidates:Object.freeze(candidates)});
+      const exact=Object.freeze({ok:true,publicModel:selection.publicModel,requirements:selection.requirements,candidates:Object.freeze(candidates)});
+      issuedSelections.add(exact);return exact;
     }
-    return Object.freeze({ok:true,snapshotId:selectionIdentity,select,
+    // Dormant advisory ordering only. A future server-owned consumer would
+    // provide an opaque seed derived from a trusted operation identity.
+    // No authority follows from the seed or this ordering. Never accept
+    // client-supplied weights, a forged selection, or recombined handles.
+    function orderCandidates(selection,seed) {
+      if(!issuedSelections.has(selection)||!token(seed)||selection.candidates.length>256)return fail("invalid_weighted_selection");
+      const tiers=new Map(),seen=new Set();
+      for(const handle of selection.candidates){
+        const bound=handles.get(handle),route=bound?.candidate.route;
+        const priority=route?.priority,weight=catalog.getMetadata(route)?.weight,id=bound?.identity.routeId;
+        if(!id||seen.has(id)||!integer(priority)||priority>1000000||!integer(weight)||weight<1||weight>1000000)return fail("invalid_weighted_selection");
+        seen.add(id);
+        if(!tiers.has(priority))tiers.set(priority,[]);
+        tiers.get(priority).push({id,weight,handle});
+      }
+      const ordered=[];
+      for(const priority of [...tiers.keys()].sort((a,b)=>a-b)){
+        const remaining=tiers.get(priority).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+        for(let draw=0;remaining.length;draw++){
+          const total=remaining.reduce((sum,row)=>sum+row.weight,0);
+          const range=0x100000000,limit=range-(range%total);
+          let ticket;
+          // Bounded rejection sampling avoids modulo bias. 256 * 1M
+          // weights fit well below the 32-bit sampling range.
+          for(let nonce=0;nonce<16;nonce++){
+            const sampled=createHash("sha256").update(JSON.stringify(["gateway-v2-weight-order-v1",seed,priority,draw,nonce])).digest().readUInt32BE(0);
+            if(sampled<limit){ticket=sampled%total;break;}
+          }
+          if(ticket===undefined)return fail("invalid_weighted_selection");
+          let i=0;
+          for(;i<remaining.length;i++){
+            if(ticket<remaining[i].weight)break;
+            ticket-=remaining[i].weight;
+          }
+          ordered.push(remaining.splice(i,1)[0].handle);
+        }
+      }
+      return Object.freeze({ok:true,candidates:Object.freeze(ordered)});
+    }
+    return Object.freeze({ok:true,snapshotId:selectionIdentity,select,orderCandidates,
       // Internal consumers only. Identity is metadata, not an issued quote.
       inspect(handle){return handles.get(handle)?.identity??null;},
       // Only an exact candidate from this table and identical request body.

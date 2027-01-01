@@ -216,3 +216,54 @@ test("issued witness rejects same-revision transport drift and stale/ABA generat
  binding.credentialGeneration=hash("credential-third");
  assert.equal(authority.publish(f).ok,true);
 });
+
+test("dormant weighted ordering uses only exact issued selection and preserves strict priority",()=>{
+ const f=fixture();
+ Object.assign(f.publication.routes[0],{priority:1,weight:1});
+ Object.assign(f.publication.routes[1],{priority:1,weight:3});
+ Object.assign(f.publication.routes[2],{priority:2,weight:1000});
+ const t=compileFixture(f),selected=select(t),seed=hash("trusted-synthetic-seed");
+ assert.equal(t.ok,true);assert.equal(selected.ok,true);
+ const order=t.orderCandidates(selected,seed);
+ assert.equal(order.ok,true);
+ assert.equal(Object.isFrozen(order.candidates),true);
+ assert.equal(new Set(order.candidates).size,3);
+ assert.ok(order.candidates.every(h=>selected.candidates.includes(h)));
+ assert.equal(t.inspect(order.candidates[2]).routeId,uuid(3));
+ assert.deepEqual(t.orderCandidates(selected,seed),order);
+ assert.equal(t.orderCandidates({...selected},seed).code,"invalid_weighted_selection");
+ assert.equal(t.orderCandidates({candidates:[selected.candidates[0],selected.candidates[0]]},seed).code,"invalid_weighted_selection");
+ assert.equal(t.orderCandidates(selected,"client-input").code,"invalid_weighted_selection");
+ assert.equal(compileFixture(f).orderCandidates(selected,seed).code,"invalid_weighted_selection");
+ // The underlying compatibility selection still has legacy order;
+ // ordering is never applied automatically or used to authorize retries.
+ assert.deepEqual(selected.candidates.map(h=>t.inspect(h).routeId),[uuid(1),uuid(2),uuid(3)]);
+ const permuted=structuredClone(f);permuted.publication.routes.reverse();
+ const other=compileFixture(permuted),otherSelected=select(other);
+ assert.equal(other.ok,true);
+ const ids=(table,result)=>result.candidates.map(h=>table.inspect(h).routeId);
+ for(let i=0;i<128;i++){
+  const seed=hash(["fixture",i]);
+  assert.deepEqual(ids(t,t.orderCandidates(selected,seed)),ids(other,other.orderCandidates(otherSelected,seed)));
+ }
+ let second=0;
+ for(let i=0;i<2000;i++){
+  const result=t.orderCandidates(selected,hash(["distribution",i]));
+  assert.equal(result.ok,true);
+  if(t.inspect(result.candidates[0]).routeId===uuid(2))second++;
+ }
+ assert.ok(second>=1400&&second<=1600,`weighted fixture first picks: ${second}`);
+});
+
+test("dormant weight ordering cannot restore excluded routes or tolerate invalid policy weight",()=>{
+ const f=fixture();f.publication.routes[0].enabled=false;
+ const t=compileFixture(f),selected=select(t);
+ const ordered=t.orderCandidates(selected,hash("fixture"));
+ assert.equal(ordered.ok,true);
+ assert.equal(ordered.candidates.length,2);
+ assert.ok(ordered.candidates.every(h=>t.inspect(h).routeId!==uuid(1)));
+ for(const weight of [0,-1,1.5,NaN,1001]){
+  const bad=fixture();bad.publication.routes[0].weight=weight;
+  assert.equal(compileFixture(bad).ok,false);
+ }
+});
