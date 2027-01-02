@@ -6,6 +6,14 @@ const listen = (server) =>
 const key = "synthetic-cost-coverage-gateway",
   metricsKey = "synthetic-cost-coverage-metrics";
 const usageCases = [
+  { id: "conflicting-input-alias", protocol: "openai-chat", usage: {prompt_tokens: 10, input_tokens: 1000, completion_tokens: 5}, expected: 0.00001, basis: "partial_lower_bound" },
+  { id: "conflicting-output-alias", protocol: "openai-chat", usage: {prompt_tokens: 10, completion_tokens: 5, output_tokens: 500}, expected: 0.00001, basis: "partial_lower_bound" },
+  { id: "conflicting-both-aliases", protocol: "openai-chat", usage: {prompt_tokens: 10, input_tokens: 1000, completion_tokens: 5, output_tokens: 500}, expected: null, basis: "unverified" },
+  { id: "malformed-output-alias", protocol: "openai-responses", usage: {input_tokens: 10, output_tokens: 5, completion_tokens: "5"}, expected: 0.00001, basis: "partial_lower_bound" },
+  { id: "ambiguous-stream-output", protocol: "openai-chat", stream: true, earlyUsage: {prompt_tokens: 10, completion_tokens: 5, output_tokens: 50}, usage: {prompt_tokens: 10, completion_tokens: 5}, expected: 0.00001, basis: "partial_lower_bound" },
+  { id: "ambiguous-stream-input", protocol: "openai-chat", stream: true, earlyUsage: {prompt_tokens: 10, input_tokens: 100, completion_tokens: 5}, usage: {prompt_tokens: 10, completion_tokens: 5}, expected: 0.00001, basis: "partial_lower_bound" },
+  { id: "matching-meter-aliases", protocol: "gemini-generate", usage: {promptTokenCount: 10, input_tokens: 10, candidatesTokenCount: 5, completion_tokens: 5}, expected: 0.00002, basis: "complete_estimate" },
+
   { id: "both-missing", protocol: "openai-chat", usage: {}, expected: null, basis: "unverified" },
   {
     id: "known-zero",
@@ -158,7 +166,8 @@ function upstreamResponse(c) {
     return [
       { choices: [{ delta: { content: "ok" }, finish_reason: null }] },
       { choices: [{ delta: {}, finish_reason: "stop" }] },
-      { choices: [], usage: {} },
+      ...(c.earlyUsage ? [{choices: [], usage: c.earlyUsage}] : []),
+      { choices: [], usage: c.usage ?? {} },
       "[DONE]",
     ]
       .map(sse)

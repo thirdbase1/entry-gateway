@@ -103,3 +103,32 @@ test("permuted distinct cache aliases never become an exact input observation", 
     }
   assert.equal(assertions,1040);
 });
+
+test("ambiguous primary token meters remain unknown through cumulative events", async () => {
+  const { usageOf, mergeUsage } = await import("./cache-write-observation.js");
+  const inputFields=["prompt_tokens","input_tokens","promptTokenCount"];
+  const outputFields=["completion_tokens","output_tokens","candidatesTokenCount"];
+  let assertions=0;
+  for(const [meter,fields] of [["input",inputFields],["output",outputFields]]) {
+    const other=meter==="input"?"completion_tokens":"prompt_tokens";
+    for(const a of fields)for(const b of fields)if(a!==b)for(let n=0;n<100;n++){
+      const good=usageOf({usage:{[a]:n,[b]:n,[other]:3}});
+      assert.equal(good[meter],n);
+      const conflict=usageOf({usage:{[a]:n,[b]:n+1,[other]:3}});
+      assert.equal(conflict[meter],undefined);
+      assert.equal(conflict[meter+"_unverified"],true);
+      for(const merged of [mergeUsage(good,conflict),mergeUsage(conflict,good),mergeUsage(mergeUsage(good,conflict),good)]){
+        assert.equal(merged[meter],undefined);
+        assert.equal(merged[meter+"_unverified"],true);
+        assert.equal(merged[meter==="input"?"output":"input"],3);
+      }
+      assertions+=12;
+    }
+    for(const invalid of ["4",-1,Number.MAX_SAFE_INTEGER+1,{},4.5]){
+      const observed=usageOf({usage:{[fields[0]]:4,[fields[1]]:invalid}});
+      assert.equal(observed[meter],undefined);
+      assert.equal(observed[meter+"_unverified"],true);
+    }
+  }
+  assert.equal(assertions,14400);
+});
