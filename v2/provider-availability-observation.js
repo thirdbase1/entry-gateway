@@ -1,6 +1,7 @@
 // Dormant observation boundary. Direct-vendor error semantics are not
 // inherited from an OpenAI-compatible protocol or a model/provider label.
 // No I/O, durable state mutation, balance estimation, retry or dispatch proof.
+import { parseUniqueBoundedJson } from "./unique-bounded-json.js";
 const PROFILES = Object.freeze({
   "openai-direct-v1": {host:"api.openai.com",protocols:["openai-chat","openai-responses"]},
   "anthropic-direct-v1": {host:"api.anthropic.com",protocols:["anthropic-messages"]},
@@ -108,7 +109,9 @@ export function createProviderAvailabilityObserver(binding) {
     const responseURL=exactURL(receipt.responseURL,enrolled.protocol==="gemini-generate");
     if(!responseURL||responseURL.hostname!==info.host||!expectedPath(enrolled.protocol,basePath,responseURL,enrolled.upstreamModel))return UNKNOWN;
     let data;
-    try{data=JSON.parse(receipt.body);}catch{return UNKNOWN;}
+    // Duplicate decoded keys can conceal contradictory provider discriminators.
+    // Ambiguous/deep receipts remain unknown; this is not retry authority.
+    try{data=parseUniqueBoundedJson(receipt.body,MAX_ERROR_BYTES);}catch{return UNKNOWN;}
     const result=describe(enrolled.profile,receipt.status,data,receipt.retryAfter);
     if(!result)return UNKNOWN;
     const [disposition,reason,retryAfterMs]=result;
