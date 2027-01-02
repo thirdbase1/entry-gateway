@@ -265,7 +265,101 @@ test("deterministic concurrent claim/settle schedule: 30,000 transitions", () =>
     assert.equal(new Set(state.pending.map(lease=>lease.sequence)).size,state.pending.length);
     if(state.mode==="probing") {
       assert.equal(state.pending.length,1); assert.equal(state.pending[0].probe,true);
+      assert.equal(state.pending[0].epoch,state.epoch);
+    } else if(state.mode==="healthy") {
+      assert.ok(state.pending.every(lease=>!lease.probe && lease.epoch===state.epoch));
+    } else {
+      assert.ok(state.pending.every(lease=>!lease.probe && lease.epoch===state.epoch-1));
     }
   }
   assert.ok(issued.size>1000);
+});
+
+test("malformed persisted health state stops selection, claim and settlement without throwing", () => {
+  const initial=createHealth("provider-a:credential-1");
+  const first=claim(initial,0,policy);
+  const valid=first.state;
+  const corrupt = [
+    {...valid,pending:null}, {...valid,pending:{}}, {...valid,pending:[null]},
+    {...valid,pending:[first.lease,first.lease]},
+    {...valid,pending:[{...first.lease,routeKey:"other"}]},
+    {...valid,pending:[{...first.lease,authorityId:"other"}]},
+    {...valid,pending:[{...first.lease,sequence:valid.nextSequence}]},
+    {...valid,pending:[{...first.lease,epoch:valid.epoch+1}]},
+    {...valid,pending:[{...first.lease,probe:true}]},
+    {...valid,nextSequence:undefined}, {...valid,nextSequence:0}, {...valid,nextSequence:1.5},
+    {...valid,nextSequence:NaN}, {...valid,nextSequence:Infinity}, {...valid,nextSequence:"2"},
+    {...valid,epoch:undefined}, {...valid,epoch:-1}, {...valid,epoch:0.5},
+    {...valid,failures:undefined}, {...valid,failures:-1}, {...valid,failures:100},
+    {...valid,mode:"unknown"}, {...valid,retryAtMs:1},
+    {...valid,mode:"cooldown",retryAtMs:null},
+    {...valid,mode:"probing",retryAtMs:1,pending:[]},
+    {...valid,epoch:valid.epoch+1}, // healthy cannot contain a retired normal lease
+    {...valid,mode:"cooldown",retryAtMs:1}, // current normal lease is not cooled
+    {...valid,mode:"cooldown",retryAtMs:1,epoch:valid.epoch+2}, // no two retired generations may overlap
+  ];
+  for (const health of corrupt) {
+    assert.deepEqual(plan({candidates:[route(initial.routeKey,{health}),route("provider-b")]}),
+      {kind:"stop",reason:"invalid_route_snapshot",response:"safe_error",status:503});
+    assert.deepEqual(claim(health,1,policy),{kind:"denied",reason:"unavailable",state:health});
+    assert.equal(settle(health,first.lease,result("success"),1,policy),health);
+  }
+  assert.equal(settle(null,first.lease,result("success"),1,policy),null);
+  assert.equal(claim(valid,1,policy).kind,"claimed");
+});
+test("valid exhausted counters deny new leases but still allow definitive cleanup", () => {
+  const h=createHealth("r"), max=Number.MAX_SAFE_INTEGER;
+  const sequence=claim({...h,nextSequence:max-1},0,policy);
+  assert.equal(sequence.state.nextSequence,max);
+  assert.equal(claim(sequence.state,1,policy).reason,"unavailable");
+  const done=settle(sequence.state,sequence.lease,result("success"),1,policy);
+  assert.equal(done.pending.length,0);
+  assert.equal(done.nextSequence,max);
+
+  // A probe can legitimately claim the last epoch and then settle; no new
+  // probe or normal attempt may enter either terminal circuit mode.
+  const probe=claim({...h,mode:"cooldown",retryAtMs:1,epoch:max-1},1,policy,{probeAuthorized:true});
+  assert.equal(probe.lease.epoch,max);
+  for (const kind of ["success","transient","local_excluded"]) {
+    assert.equal(claim(probe.state,2,policy,{probeAuthorized:true}).reason,"unavailable");
+    const settled=settle(probe.state,probe.lease,result(kind),2,policy);
+    assert.equal(settled.epoch,max);
+    assert.equal(settled.mode,kind==="success"?"healthy":"cooldown");
+    assert.equal(settled.pending.length,0);
+    assert.equal(claim(settled,3,policy,{probeAuthorized:true}).reason,"unavailable");
+  }
+
+  // Cooling at the penultimate epoch retires outstanding normal attempts.
+  const first=claim({...h,epoch:max-1},0,policy);
+  const second=claim(first.state,0,policy);
+  const cooled=settle(second.state,first.lease,result("provider_credit"),1,policy);
+  assert.equal(cooled.epoch,max);
+  assert.equal(cooled.mode,"cooldown");
+  assert.equal(cooled.pending.length,1);
+  const cleared=settle(cooled,second.lease,result("success"),2,policy);
+  assert.equal(cleared.pending.length,0);
+  assert.equal(cleared.mode,"cooldown");
+  assert.equal(cleared.retryAtMs,cooled.retryAtMs);
+});
+
+test("synthetic saturated cooldown allows only retired lease cleanup", () => {
+  const h=createHealth("r"), max=Number.MAX_SAFE_INTEGER;
+  const a=claim(h,0,policy), b=claim(a.state,0,policy);
+  // Synthetic exhausted state only: no normal claim can mint at max. A
+  // saturated cooldown must still definitively remove prior leases without
+  // declaring recovery or extending the already-retired generation.
+  const saturated={...b.state,epoch:max,pending:b.state.pending.map(lease=>({...lease,epoch:max}))};
+  const cooled=settle(saturated,saturated.pending[0],result("provider_credit"),1,policy);
+  assert.equal(cooled.mode,"cooldown");
+  assert.equal(cooled.epoch,max);
+  assert.equal(cooled.pending.length,1);
+  assert.equal(claim(cooled,100,policy,{probeAuthorized:true}).reason,"unavailable");
+  for(const kind of ["success","provider_credit","rate_limit","transient","unknown"]){
+    const done=settle(cooled,cooled.pending[0],result(kind),50,policy);
+    assert.equal(done.mode,"cooldown");
+    assert.equal(done.retryAtMs,cooled.retryAtMs);
+    assert.equal(done.epoch,max);
+    assert.equal(done.pending.length,0);
+    assert.equal(claim(done,100,policy,{probeAuthorized:true}).reason,"unavailable");
+  }
 });

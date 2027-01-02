@@ -61,8 +61,39 @@ export function createRouteHealth(routeKey, authorityId) {
     failures: 0, retryAtMs: null, pending: [] });
 }
 
+// The reducer operates on trusted state, but stale/corrupt persisted state
+// must fail closed instead of issuing an invalid lease or throwing at its
+// pending list. Validation establishes shape only, never admission authority.
+function validHealthState(state) {
+  if (!state || !validId(state.routeKey) || !validId(state.authorityId)
+      || !integer(state.epoch) || !integer(state.nextSequence,1)
+      || !integer(state.failures,0,99) || !Array.isArray(state.pending)
+      || state.pending.length > 1024) return false;
+  if (state.mode === "healthy") {
+    if (state.retryAtMs !== null) return false;
+  } else if (state.mode === "cooldown" || state.mode === "probing") {
+    if (!integer(state.retryAtMs) || state.failures !== 0) return false;
+  } else return false;
+  if (state.mode === "probing" && state.pending.length !== 1) return false;
+  const sequences = new Set();
+  for (const lease of state.pending) {
+    if (!lease || lease.routeKey !== state.routeKey || lease.authorityId !== state.authorityId
+        || !integer(lease.sequence,1) || lease.sequence >= state.nextSequence || sequences.has(lease.sequence)
+        || !integer(lease.epoch) || lease.epoch > state.epoch || typeof lease.probe !== "boolean"
+        || lease.probe !== (state.mode === "probing")
+        || (state.mode !== "cooldown" && lease.epoch !== state.epoch)
+        // A normal cooldown retires the immediately previous generation.
+        // At the exhausted epoch, cool() saturates instead of advancing;
+        // retain definitive cleanup of that generation but never admit it.
+        || (state.mode === "cooldown" && lease.epoch !== state.epoch - 1
+          && !(state.epoch === Number.MAX_SAFE_INTEGER && lease.epoch === state.epoch))) return false;
+    sequences.add(lease.sequence);
+  }
+  return true;
+}
+
 function eligibility(state, nowMs, policy) {
-  if (!integer(nowMs) || !state || !validId(state.routeKey) || !validId(state.authorityId)) return "unavailable";
+  if (!integer(nowMs) || !validHealthState(state)) return "unavailable";
   if (state.nextSequence >= Number.MAX_SAFE_INTEGER || state.epoch >= Number.MAX_SAFE_INTEGER) return "unavailable";
   if (state.mode === "healthy") return state.pending.length < policy.maxInFlight ? "normal" : "busy";
   if (state.mode === "probing") return "busy";
@@ -103,12 +134,14 @@ function cool(state, nowMs, duration) {
 // unresolved work. A stale settlement merely removes its own pending lease;
 // it cannot reopen or cool a more recent circuit generation.
 export function settleProviderHealthAttempt(state, lease, outcome, nowMs, policy) {
-  if (!lease || lease.routeKey !== state.routeKey || lease.authorityId !== state.authorityId || !integer(nowMs)
+  if (!validHealthState(state) || !lease || lease.routeKey !== state.routeKey || lease.authorityId !== state.authorityId || !integer(nowMs)
       || outcome?.attemptReleased !== true) return state;
   const found = state.pending.find(item => item.sequence === lease.sequence && item.epoch === lease.epoch && item.probe === lease.probe);
   if (!found) return state;
   const next = healthState({ ...state, pending: state.pending.filter(item => item !== found) });
-  if (lease.epoch !== state.epoch) return next;
+  // Even a same-epoch pending lease in a saturated cooldown is retired:
+  // the exhausted generation cannot advance, reopen or extend the circuit.
+  if (lease.epoch !== state.epoch || state.mode === "cooldown") return next;
   const kind = outcome.kind;
   if (kind === "success") {
     return healthState({ ...next, mode: "healthy", failures: 0, retryAtMs: null });
@@ -154,7 +187,7 @@ export function decideProviderAttempt({ requestKey, snapshotId, modelId, protoco
   for (const route of candidates) {
     if (!route || route.snapshotId !== snapshotId || !validId(route.routeKey) || byKey.has(route.routeKey)
       || !integer(route.routeRevision, 1) || !validId(route.routeAuthorityId)
-      || route.health?.routeKey !== route.routeKey || route.health?.authorityId !== route.routeAuthorityId)
+      || !validHealthState(route.health) || route.health.routeKey !== route.routeKey || route.health.authorityId !== route.routeAuthorityId)
       return stop("invalid_route_snapshot", "safe_error", 503);
     byKey.set(route.routeKey, route);
   }
