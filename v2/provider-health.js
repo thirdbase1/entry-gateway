@@ -81,7 +81,12 @@ function validHealthState(state) {
         || !integer(lease.sequence,1) || lease.sequence >= state.nextSequence || sequences.has(lease.sequence)
         || !integer(lease.epoch) || lease.epoch > state.epoch || typeof lease.probe !== "boolean"
         || lease.probe !== (state.mode === "probing")
-        || (state.mode === "probing" && lease.epoch !== state.epoch)) return false;
+        || (state.mode !== "cooldown" && lease.epoch !== state.epoch)
+        // A normal cooldown retires the immediately previous generation.
+        // At the exhausted epoch, cool() saturates instead of advancing;
+        // retain definitive cleanup of that generation but never admit it.
+        || (state.mode === "cooldown" && lease.epoch !== state.epoch - 1
+          && !(state.epoch === Number.MAX_SAFE_INTEGER && lease.epoch === state.epoch))) return false;
     sequences.add(lease.sequence);
   }
   return true;
@@ -134,7 +139,9 @@ export function settleProviderHealthAttempt(state, lease, outcome, nowMs, policy
   const found = state.pending.find(item => item.sequence === lease.sequence && item.epoch === lease.epoch && item.probe === lease.probe);
   if (!found) return state;
   const next = healthState({ ...state, pending: state.pending.filter(item => item !== found) });
-  if (lease.epoch !== state.epoch) return next;
+  // Even a same-epoch pending lease in a saturated cooldown is retired:
+  // the exhausted generation cannot advance, reopen or extend the circuit.
+  if (lease.epoch !== state.epoch || state.mode === "cooldown") return next;
   const kind = outcome.kind;
   if (kind === "success") {
     return healthState({ ...next, mode: "healthy", failures: 0, retryAtMs: null });
