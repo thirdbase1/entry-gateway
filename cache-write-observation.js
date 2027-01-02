@@ -25,9 +25,21 @@ function ttlObservation(raw, fields) {
   };
 }
 
+// Different provider-compatible spellings may describe the same counter.
+// Keep absence (null/undefined) compatible with sparse usage, but never
+// select one of two disagreeing counts or silently discard a malformed alias.
+function observeAggregateAliases(values) {
+  const supplied = values.filter(value => value != null);
+  const known = supplied.map(reportedTokenCount).filter(value => value !== undefined);
+  const unverified = known.length !== supplied.length || new Set(known).size > 1;
+  return { aggregate: unverified ? undefined : known[0], unverified,
+    lowerBound: Math.max(0, ...known) };
+}
 export function observeCacheWrite(u, promptDetails) {
-  const rawWrite = u.cache_creation_input_tokens ?? u.cache_write_input_tokens ?? u.cache_write_tokens ?? promptDetails.cache_write_tokens;
-  const aggregate = reportedTokenCount(rawWrite);
+  const writes = observeAggregateAliases([u.cache_creation_input_tokens, u.cache_write_input_tokens,
+    u.cache_write_tokens, promptDetails.cache_write_tokens, u.prompt_tokens_details?.cache_write_tokens,
+    u.input_tokens_details?.cache_write_tokens]);
+  const aggregate = writes.aggregate;
   const openai = ttlObservation(promptDetails.cache_write_tokens_details, [["30m", "ttl_30m_tokens"], ["12h", "ttl_12h_tokens"]]);
   const anthropic = ttlObservation(u.cache_creation ?? promptDetails.cache_creation, [["5m", "ephemeral_5m_input_tokens"], ["1h", "ephemeral_1h_input_tokens"]]);
   const observations = [openai, anthropic].filter(Boolean);
@@ -36,13 +48,13 @@ export function observeCacheWrite(u, promptDetails) {
   const totals = observations.map(value => cacheWriteDetailTotal(value.details));
   const allComplete = totals.length > 0 && totals.every(total => total !== undefined);
   const inferredTotal = allComplete && totals.every(total => total === totals[0]) ? totals[0] : undefined;
-  const lowerBound = Math.max(aggregate ?? 0, ...observations.map(value => value.lowerBound));
+  const lowerBound = Math.max(writes.lowerBound, ...observations.map(value => value.lowerBound));
   // Any positive count exceeding a declared aggregate is contradictory.
   // Do not price it or label it complete. A safe individual counter still
   // carries useful lower-bound diagnostics if adding counters overflowed.
-  const unverified = observations.some(value => value.overflow) ||
+  const unverified = writes.unverified || observations.some(value => value.overflow) ||
     (aggregate !== undefined && observations.some(value => value.lowerBound > aggregate)) ||
-    (aggregate === undefined && inferredTotal === undefined && (rawWrite !== undefined || observations.length > 0));
+    (aggregate === undefined && inferredTotal === undefined && observations.length > 0);
   if (unverified) return { cacheWrite: 0, unverified: true, ...(lowerBound > 0 ? { lowerBound } : {}) };
   const cacheWrite = aggregate ?? inferredTotal ?? 0;
   const details = observations.length === 1 ? matchingCacheWriteDetails(observations[0].details, cacheWrite) : undefined;
@@ -73,10 +85,12 @@ export const usageOf = x => {
   // OpenAI-style fields already handled below, so any DeepSeek route
   // reports cache hits correctly too, not just OpenAI/Anthropic-shaped
   // ones.
-  const rawRead = u.cache_read_input_tokens ?? u.cache_read_tokens ?? u.cached_tokens ?? promptDetails.cached_tokens ?? u.cachedContentTokenCount ?? u.prompt_cache_hit_tokens;
-  const cacheRead = reportedTokenCount(rawRead) ?? 0;
+  const read = observeAggregateAliases([u.cache_read_input_tokens, u.cache_read_tokens, u.cached_tokens,
+    promptDetails.cached_tokens, u.prompt_tokens_details?.cached_tokens, u.input_tokens_details?.cached_tokens,
+    u.cachedContentTokenCount, u.prompt_cache_hit_tokens]);
+  const cacheRead = read.aggregate ?? 0;
   const write = observeCacheWrite(u, promptDetails);
-  const malformedCache = (rawRead !== undefined && reportedTokenCount(rawRead) === undefined) || write.unverified;
+  const malformedCache = read.unverified || write.unverified;
   return {
     input: reportedTokenCount(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount),
     output: reportedTokenCount(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount),
