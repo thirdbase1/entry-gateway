@@ -90,14 +90,21 @@ export const usageOf = x => {
     u.cachedContentTokenCount, u.prompt_cache_hit_tokens]);
   const cacheRead = read.aggregate ?? 0;
   const write = observeCacheWrite(u, promptDetails);
-  const malformedCache = read.unverified || write.unverified;
+  // A provider-compatible alias is evidence of the same meter, not a
+  // priority order. Disagreeing/malformed aliases cannot establish a cost,
+  // even if a later sparse stream event reports a plausible value.
+  const input = observeAggregateAliases([u.prompt_tokens, u.input_tokens, u.promptTokenCount]);
+  const output = observeAggregateAliases([u.completion_tokens, u.output_tokens, u.candidatesTokenCount]);
+  const malformedInput = input.unverified || read.unverified || write.unverified;
   return {
-    input: reportedTokenCount(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount),
-    output: reportedTokenCount(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount),
+    input: input.aggregate,
+    output: output.aggregate,
     cache_read: cacheRead,
     cache_write: write.cacheWrite,
     ...(write.lowerBound ? { cache_write_lower_bound: write.lowerBound } : {}),
-    ...(malformedCache ? { input_breakdown_unverified: true } : {}),
+    ...(malformedInput ? { input_breakdown_unverified: true } : {}),
+    ...(input.unverified ? { input_unverified: true } : {}),
+    ...(output.unverified ? { output_unverified: true } : {}),
     ...(write.details ? { cache_write_details: write.details } : {}),
     reasoning: u.reasoning_tokens ?? completionDetails.reasoning_tokens ?? u.thoughtsTokenCount ?? 0
   };
@@ -110,7 +117,8 @@ export const usageOf = x => {
 // the latest non-null usageOf() result clobbered message_start's real cache
 // counts with message_delta's zeroed-out ones. Every field only grows or
 // stays flat across one response's events, so taking the max per-field
-// across all events seen is always correct and never double-counts.
+// across coherent cumulative observations preserves the known meters without
+// double-counting. A contradictory primary meter is sticky unknown instead.
 export function mergeUsage(prev, next) {
   if (!next) return prev;
   if (!prev) return next;
@@ -120,12 +128,14 @@ export function mergeUsage(prev, next) {
   const details = matchingCacheWriteDetails(next.cache_write_details, cacheWrite) ?? matchingCacheWriteDetails(prev.cache_write_details, cacheWrite);
   const maxKnown = (a, b) => a === undefined ? b : b === undefined ? a : Math.max(a, b);
   return {
-    input: maxKnown(prev.input, next.input),
-    output: maxKnown(prev.output, next.output),
+    input: prev.input_unverified || next.input_unverified ? undefined : maxKnown(prev.input, next.input),
+    output: prev.output_unverified || next.output_unverified ? undefined : maxKnown(prev.output, next.output),
     cache_read: Math.max(prev.cache_read || 0, next.cache_read || 0),
     cache_write: cacheWrite,
     ...(prev.cache_write_lower_bound || next.cache_write_lower_bound ? { cache_write_lower_bound: Math.max(prev.cache_write_lower_bound || 0, next.cache_write_lower_bound || 0, cacheWrite) } : {}),
     ...(prev.input_breakdown_unverified || next.input_breakdown_unverified ? { input_breakdown_unverified: true } : {}),
+    ...(prev.output_unverified || next.output_unverified ? { output_unverified: true } : {}),
+    ...(prev.input_unverified || next.input_unverified ? { input_unverified: true } : {}),
     ...(details ? { cache_write_details: details } : {}),
     reasoning: Math.max(prev.reasoning || 0, next.reasoning || 0),
   };
