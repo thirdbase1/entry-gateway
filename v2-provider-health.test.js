@@ -269,3 +269,47 @@ test("deterministic concurrent claim/settle schedule: 30,000 transitions", () =>
   }
   assert.ok(issued.size>1000);
 });
+
+test("malformed persisted health state stops selection, claim and settlement without throwing", () => {
+  const initial=createHealth("provider-a:credential-1");
+  const first=claim(initial,0,policy);
+  const valid=first.state;
+  const corrupt = [
+    {...valid,pending:null}, {...valid,pending:{}}, {...valid,pending:[null]},
+    {...valid,pending:[first.lease,first.lease]},
+    {...valid,pending:[{...first.lease,routeKey:"other"}]},
+    {...valid,pending:[{...first.lease,authorityId:"other"}]},
+    {...valid,pending:[{...first.lease,sequence:valid.nextSequence}]},
+    {...valid,pending:[{...first.lease,epoch:valid.epoch+1}]},
+    {...valid,pending:[{...first.lease,probe:true}]},
+    {...valid,nextSequence:undefined}, {...valid,nextSequence:0}, {...valid,nextSequence:1.5},
+    {...valid,nextSequence:NaN}, {...valid,nextSequence:Infinity}, {...valid,nextSequence:"2"},
+    {...valid,epoch:undefined}, {...valid,epoch:-1}, {...valid,epoch:0.5},
+    {...valid,failures:undefined}, {...valid,failures:-1}, {...valid,failures:100},
+    {...valid,mode:"unknown"}, {...valid,retryAtMs:1},
+    {...valid,mode:"cooldown",retryAtMs:null},
+    {...valid,mode:"probing",retryAtMs:1,pending:[]},
+  ];
+  for (const health of corrupt) {
+    assert.deepEqual(plan({candidates:[route(initial.routeKey,{health}),route("provider-b")]}),
+      {kind:"stop",reason:"invalid_route_snapshot",response:"safe_error",status:503});
+    assert.deepEqual(claim(health,1,policy),{kind:"denied",reason:"unavailable",state:health});
+    assert.equal(settle(health,first.lease,result("success"),1,policy),health);
+  }
+  assert.equal(settle(null,first.lease,result("success"),1,policy),null);
+  assert.equal(claim(valid,1,policy).kind,"claimed");
+});
+test("valid exhausted counters deny new leases but still allow definitive cleanup", () => {
+  const h=createHealth("r");
+  const started=claim(h,0,policy);
+  for (const state of [
+    {...started.state,nextSequence:Number.MAX_SAFE_INTEGER},
+    {...started.state,epoch:Number.MAX_SAFE_INTEGER},
+  ]) {
+    assert.equal(claim(state,1,policy).reason,"unavailable");
+    const done=settle(state,started.lease,result("success"),1,policy);
+    assert.equal(done.pending.length,0);
+    assert.equal(done.nextSequence,state.nextSequence);
+    assert.equal(done.epoch,state.epoch);
+  }
+});
