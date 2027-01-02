@@ -1,6 +1,7 @@
 // Operator-owned private configuration loader. No HTTP input, legacy provider
 // environment lookup or public configuration API is accepted here.
 import { createHash } from "node:crypto";
+import { parseUniqueBoundedJson } from "./unique-bounded-json.js";
 import { createTrustedRoutePublicationAuthority,compileTrustedRouteTable } from "./trusted-route-table.js";
 const unavailable=()=>Error("invalid_operator_authority_config");
 const token=v=>typeof v==="string"&&v.length===64&&/^[a-f0-9]{64}$/.test(v);
@@ -15,30 +16,10 @@ const exact=(v,keys)=>{if(!plain(v)||Object.keys(v).length!==keys.length||!keys.
 const array=(v,max)=>{if(!Array.isArray(v)||v.length>max)throw unavailable();return v;};
 const clone=v=>structuredClone(v);
 
-/** JSON.parse discards repeated keys. Lexically scan the bounded source first,
- * comparing decoded key strings (including escaped spelling) before parsing.
- * Depth/node bounds apply before object construction; this is not a total
- * runtime-memory guarantee. No source values are echoed in any error. */
+// Preserve the operator-facing error contract; observations use the same
+// bounded unique decoder without importing operator authority.
 export function parseUniqueOperatorJson(raw,maxBytes=MAX_CONFIG){
-  if(typeof raw!=="string"||!raw.length||byteLength(raw)>maxBytes)throw unavailable();
-  let i=0,nodes=0;
-  const ws=()=>{while(i<raw.length&&/[ \t\r\n]/.test(raw[i]))i++;};
-  function str(){
-    if(raw[i]!=="\"")throw unavailable();const start=i++;
-    while(i<raw.length){const c=raw[i++];if(c==="\"")return raw.slice(start,i);if(c==="\\"){if(i>=raw.length)throw unavailable();i++;}else if(c.charCodeAt(0)<32)throw unavailable();}
-    throw unavailable();
-  }
-  function value(depth){
-    if(depth>32||++nodes>20000)throw unavailable();ws();const c=raw[i];
-    if(c==="{"){
-      i++;ws();if(raw[i]==="}"){i++;return;}const keys=new Set();
-      for(;;){ws();const key=JSON.parse(str());if(keys.has(key)||["__proto__","prototype","constructor"].includes(key))throw unavailable();keys.add(key);ws();if(raw[i++]!==":")throw unavailable();value(depth+1);ws();const end=raw[i++];if(end==="}")return;if(end!==",")throw unavailable();}
-    }
-    if(c==="["){i++;ws();if(raw[i]==="]"){i++;return;}for(;;){value(depth+1);ws();const end=raw[i++];if(end==="]")return;if(end!==",")throw unavailable();}}
-    if(c==="\""){str();return;}
-    const start=i;while(i<raw.length&&!/[ ,\t\r\n}\]]/.test(raw[i]))i++;if(i===start)throw unavailable();
-  }
-  try{value(0);ws();if(i!==raw.length)throw unavailable();return JSON.parse(raw);}catch{throw unavailable();}
+  try{return parseUniqueBoundedJson(raw,maxBytes);}catch{throw unavailable();}
 }
 function configText(bindings){
   const direct=bindings.GATEWAY_V2_AUTHORITY_CONFIG_JSON,manifestRaw=bindings.GATEWAY_V2_AUTHORITY_CONFIG_MANIFEST_JSON;

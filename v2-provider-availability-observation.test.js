@@ -121,3 +121,35 @@ test("direct status-only profiles abstain on contradictory or unverified structu
    const result=observe(receipt);assert.equal(result.disposition,expected);safe(result);
  }
 });
+
+test("ambiguous duplicate provider JSON never changes future-route health evidence",()=>{
+ const samples=[
+   ["openai-direct-v1",429,'{"error":{"message":"fixture","code":"rate_limit_exceeded","code":"credit_balance_exhausted"}}'],
+   ["openai-direct-v1",429,'{"error":{"message":"fixture","code":"rate_limit_exceeded","\\u0063ode":"credit_balance_exhausted"}}'],
+   ["openai-direct-v1",429,'{"error":{"message":"fixture","code":"rate_limit_exceeded"},"error":{"message":"fixture","code":"credit_balance_exhausted"}}'],
+   ["openai-direct-v1",429,'{"error":{"message":"fixture","code":"rate_limit_exceeded","code":"rate_limit_exceeded"}}'],
+   ["anthropic-direct-v1",429,'{"type":"error","error":{"message":"fixture","type":"rate_limit_error","details":{"error_code":"schema_compilation_rate_limit_exceeded","error_code":"enforced_spend_limit_reached"}}}'],
+   ["gemini-generate-direct-v1",401,'{"error":{"message":"fixture","code":403,"code":401,"status":"UNAUTHENTICATED"}}'],
+   ["deepseek-direct-v1",402,'{"error":{"message":"fixture","type":"authentication_error","type":null}}'],
+   ["fireworks-nexus-direct-v1",402,'{"error":{"message":"fixture","code":"unrecognized","code":null}}'],
+   ["openai-direct-v1",429,'{"error":{"message":"fixture","code":"credit_balance_exhausted","metadata":{"x":1,"x":2}}}'],
+   ["openai-direct-v1",429,'{"error":{"message":"fixture","code":"credit_balance_exhausted","metadata":{"__proto__":{}}}}'],
+   ["openai-direct-v1",429,'{"error":{"message":"fixture","code":"credit_balance_exhausted","metadata":'+"[".repeat(33)+"0"+"]".repeat(33)+"}}"],
+ ];
+ for(const [profile,status,body] of samples){
+   const {observe,receipt}=fixture(profile,status,{}, {body});
+   const result=observe(receipt);
+   assert.equal(result.disposition,"unknown");
+   safe(result);
+ }
+});
+test("unique nested optional metadata and escaped discriminators remain compatible",()=>{
+ const {observe,receipt}=fixture("openai-direct-v1",429,{});
+ const body='{"error":{"message":"fixture","\\u0063ode":"rate_limit_exceeded","metadata":[{"x":1},{"x":2}],"type":null}}';
+ const result=observe({...receipt,body,retryAfter:"1"});
+ assert.equal(result.disposition,"rate_limit");assert.equal(result.retryAfterMs,1000);safe(result);
+ for(let depth=0;depth<=28;depth++){
+   const body='{"error":{"message":"fixture","code":"credit_balance_exhausted","metadata":'+"[".repeat(depth)+"0"+"]".repeat(depth)+"}}";
+   const result=observe({...receipt,body});assert.equal(result.disposition,"provider_credit");safe(result);
+ }
+});
